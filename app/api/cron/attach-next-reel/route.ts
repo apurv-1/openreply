@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db/client";
+import { authorizeCron } from "@/lib/internal-auth";
 import { getUserMedia, type InstagramMedia } from "@/lib/meta/client";
 import { decryptToken } from "@/lib/meta/oauth";
 
@@ -9,8 +10,8 @@ import { decryptToken } from "@/lib/meta/oauth";
  * Instagram sends no webhook when a new media is published, so we poll: for
  * every campaign awaiting the creator's next reel, find the earliest reel that
  * was posted after the campaign was created and attach the campaign to it.
- * Runs on a schedule (see vercel.json) — the campaign goes live within one
- * cron interval of the reel being posted.
+ * Runs on a schedule: vercel.json on Vercel, or docker/cron/crontab on the Mac,
+ * so the campaign goes live within one cron interval of the reel being posted.
  */
 
 function isReel(media: InstagramMedia): boolean {
@@ -18,18 +19,11 @@ function isReel(media: InstagramMedia): boolean {
 }
 
 export async function GET(request: NextRequest) {
-  const authHeader = request.headers.get("authorization");
-  const cronSecret = process.env.CRON_SECRET || process.env.NEXTAUTH_SECRET;
-
-  if (authHeader !== `Bearer ${cronSecret}`) {
-    return NextResponse.json(
-      { success: false, error: "Unauthorized" },
-      { status: 401 }
-    );
-  }
+  const denied = authorizeCron(request);
+  if (denied) return denied;
 
   const pending = await prisma.automation.findMany({
-    where: { pendingNextReel: true },
+    where: { pendingNextReel: true, platform: "INSTAGRAM" },
     include: { instagramAccount: true },
   });
 
@@ -40,6 +34,7 @@ export async function GET(request: NextRequest) {
   >();
   for (const automation of pending) {
     const key = automation.instagramAccountId;
+    if (key === null) continue;
     const entry = byAccount.get(key);
     if (entry) entry.automations.push(automation);
     else byAccount.set(key, { account: automation.instagramAccount, automations: [automation] });

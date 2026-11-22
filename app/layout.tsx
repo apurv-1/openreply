@@ -24,7 +24,8 @@ export default function RootLayout({
     <html lang="en" className="h-full dark">
       <body className="min-h-full bg-background text-foreground font-sans antialiased">
         {children}
-        <Analytics />
+        {/* Vercel serves the analytics script; anywhere else it 404s on every page load. */}
+        {process.env.VERCEL ? <Analytics /> : null}
       </body>
     </html>
   );

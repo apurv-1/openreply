@@ -15,6 +15,8 @@ const {
   mockQueueAdd,
   mockReserveWorkspaceDMSend,
   mockReleaseWorkspaceDMReservation,
+  mockSendCommentReply,
+  mockReserveInstagramPublicReply,
 } = vi.hoisted(() => ({
   mockPrisma: {
     automation: {
@@ -48,6 +50,8 @@ const {
   mockQueueAdd: vi.fn(),
   mockReserveWorkspaceDMSend: vi.fn(),
   mockReleaseWorkspaceDMReservation: vi.fn(),
+  mockSendCommentReply: vi.fn(),
+  mockReserveInstagramPublicReply: vi.fn(),
 }));
 
 vi.mock("@/lib/db/client", () => ({
@@ -62,7 +66,7 @@ vi.mock("@/lib/meta/client", () => ({
   sendDirectMessageWithButton: mockSendDirectMessageWithButton,
   sendDirectMessage: mockSendDirectMessage,
   sendDirectMessageWithLinkButton: mockSendDirectMessageWithLinkButton,
-  sendCommentReply: vi.fn(),
+  sendCommentReply: mockSendCommentReply,
   MetaApiError: class MetaApiError extends Error {
     code: number;
     constructor(
@@ -93,6 +97,10 @@ vi.mock("@/lib/utils/rate-limiter", () => ({
 vi.mock("@/lib/billing/usage", () => ({
   reserveWorkspaceDMSend: mockReserveWorkspaceDMSend,
   releaseWorkspaceDMReservation: mockReleaseWorkspaceDMReservation,
+}));
+
+vi.mock("@/lib/campaigns/reply-rotation", () => ({
+  reserveInstagramPublicReply: mockReserveInstagramPublicReply,
 }));
 
 vi.mock("@/lib/ops/worker-health", () => ({
@@ -127,6 +135,7 @@ const usagePeriodStart = new Date("2026-05-01T00:00:00.000Z");
 const mockAutomation = {
   id: "auto_789",
   workspaceId: "workspace_123",
+  platform: "INSTAGRAM",
   instagramAccountId: "ig_account_row_1",
   postId: "media_101",
   keywords: ["LINK", "PRICE"],
@@ -260,9 +269,32 @@ beforeEach(() => {
     message_id: "msg_006",
   });
   mockGetUserFollowStatus.mockResolvedValue(true);
+  mockSendCommentReply.mockResolvedValue({ id: "reply_001" });
+  mockReserveInstagramPublicReply.mockResolvedValue("Sent, {username}!");
 });
 
 describe("DM Worker — Full Pipeline", () => {
+  it("never acts on a row without an Instagram account or a DM", async () => {
+    // The where clause already filters on platform; this covers a row that
+    // reaches the loop anyway.
+    mockPrisma.automation.findMany.mockResolvedValue([
+      {
+        ...mockAutomation,
+        platform: "YOUTUBE",
+        instagramAccountId: null,
+        instagramAccount: null,
+        dmMessage: null,
+      },
+    ]);
+    const processor = getProcessor();
+
+    await processor(createMockJob());
+
+    expect(mockPrisma.dmLog.findUnique).not.toHaveBeenCalled();
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+    expect(mockSendCommentReply).not.toHaveBeenCalled();
+  });
+
   it("should send a private reply for a matching comment", async () => {
     const processor = getProcessor();
 
@@ -271,6 +303,8 @@ describe("DM Worker — Full Pipeline", () => {
     expect(mockPrisma.automation.findMany).toHaveBeenCalledWith({
       where: {
         OR: [{ postId: "media_101" }, { matchAnyPost: true }],
+        // YouTube campaigns are never selected for an Instagram comment.
+        platform: "INSTAGRAM",
         isActive: true,
         instagramAccount: { instagramId: "ig_456" },
       },
@@ -748,5 +782,73 @@ describe("DM Worker — Full Pipeline", () => {
       "commenter_999",
       "Hey commenter_user! Here is the link: https://example.com"
     );
+  });
+});
+
+describe("DM Worker - public reply rotation", () => {
+  const replyAutomation = {
+    ...mockAutomation,
+    publicReplyEnabled: true,
+    publicReplyMessages: ["Sent, {username}!", "Check your DMs."],
+  };
+
+  it("posts the text reserved by the least-used rotation", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([replyAutomation]);
+    const processor = getProcessor();
+
+    await processor(createMockJob());
+
+    expect(mockReserveInstagramPublicReply).toHaveBeenCalledWith({
+      automationId: "auto_789",
+      commentId: "comment_555",
+      replies: ["Sent, {username}!", "Check your DMs."],
+    });
+    expect(mockSendCommentReply).toHaveBeenCalledWith(
+      "decrypted_token",
+      "comment_555",
+      "Sent, commenter_user!"
+    );
+    // The log row exists before the reservation writes to it.
+    expect(mockPrisma.dmLog.create.mock.invocationCallOrder[0]).toBeLessThan(
+      mockReserveInstagramPublicReply.mock.invocationCallOrder[0]
+    );
+  });
+
+  it("reuses the text stored by an earlier attempt without a new pick", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([replyAutomation]);
+    mockPrisma.dmLog.findUnique.mockResolvedValue({
+      id: "existing_log",
+      status: "SENT",
+      publicReplySentAt: null,
+      publicReplyText: "Check your DMs.",
+    });
+    const processor = getProcessor();
+
+    await processor(createMockJob());
+
+    expect(mockReserveInstagramPublicReply).not.toHaveBeenCalled();
+    expect(mockSendCommentReply).toHaveBeenCalledWith(
+      "decrypted_token",
+      "comment_555",
+      "Check your DMs."
+    );
+    // The DM was already sent, so only the public reply is retried.
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+  });
+
+  it("records the error when the reservation fails, and still sends the DM", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([replyAutomation]);
+    mockReserveInstagramPublicReply.mockRejectedValue(new Error("db down"));
+    const processor = getProcessor();
+
+    await processor(createMockJob());
+
+    expect(mockSendCommentReply).not.toHaveBeenCalled();
+    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: { publicReplyError: expect.stringContaining("db down") },
+      })
+    );
+    expect(mockSendPrivateReply).toHaveBeenCalled();
   });
 });

@@ -31,8 +31,12 @@ Never commit any of these, and rotate one if it is exposed anywhere it could be 
 
 - `DATABASE_URL`, `REDIS_URL`
 - `NEXTAUTH_SECRET`, `CRON_SECRET`, `ENCRYPTION_KEY`
+- `OPENREPLY_API_KEY`
+- `POSTGRES_PASSWORD`, `REDIS_PASSWORD`
+- The Cloudflare tunnel token in `.env.tunnel`
 - `RESEND_API_KEY`
 - `INSTAGRAM_APP_SECRET`, `FACEBOOK_APP_SECRET`
+- `GOOGLE_CLIENT_SECRET`
 - Live webhook payloads that contain user data
 
 ## Disclosure

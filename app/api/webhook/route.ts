@@ -9,8 +9,10 @@ import {
 } from "@/lib/meta/webhook";
 import { POSTBACK_JOB_NAME } from "@/lib/queue/client";
 import { Prisma } from "@/app/generated/prisma/client";
+import { firstInWindow } from "@/lib/ops/first-in-window";
 
 const OPENING_DM_READ_FALLBACK_DELAY_MS = 5 * 60 * 1000;
+const SIGNATURE_FAILURE_LOG_WINDOW_SECONDS = 10 * 60;
 
 export async function GET(request: NextRequest) {
   const searchParams = request.nextUrl.searchParams;
@@ -36,20 +38,30 @@ export async function POST(request: NextRequest) {
     // Record the attempt so a signature mismatch is visible rather than a
     // silent 401. This is the common symptom of FACEBOOK_APP_SECRET being
     // set to the wrong app's secret for the webhook's signing key.
-    await prisma.operationalEvent
-      .create({
-        data: {
-          source: "SYSTEM",
-          level: "WARNING",
-          message: "Webhook signature verification failed",
-          payload: {
-            hadSignatureHeader: Boolean(signature),
-            bodyLength: rawBody.length,
-            bodyPreview: rawBody.slice(0, 200),
+    // Anyone on the internet can POST here unsigned, so only the first failure
+    // in each window is written, which caps the table at 144 rows a day.
+    if (
+      await firstInWindow(
+        "ops:webhook-signature-failed",
+        SIGNATURE_FAILURE_LOG_WINDOW_SECONDS
+      )
+    ) {
+      await prisma.operationalEvent
+        .create({
+          data: {
+            source: "SYSTEM",
+            level: "WARNING",
+            message:
+              "Webhook signature verification failed (first in this 10-minute window; later failures in the window are not logged)",
+            payload: {
+              hadSignatureHeader: Boolean(signature),
+              bodyLength: rawBody.length,
+              bodyPreview: rawBody.slice(0, 200),
+            },
           },
-        },
-      })
-      .catch(() => {});
+        })
+        .catch(() => {});
+    }
     return NextResponse.json(
       { success: false, error: "Invalid signature" },
       { status: 401 }

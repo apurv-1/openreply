@@ -13,7 +13,7 @@ Thanks for wanting to help. OpenReply is public so the comment-to-DM engine is s
 
 ```bash
 npm install
-docker-compose up -d
+docker compose up -d      # Postgres and Redis for development, on 127.0.0.1
 cp .env.example .env      # fill in the values, see docs/setup.md
 npm run db:generate
 npm run db:migrate

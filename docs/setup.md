@@ -20,7 +20,7 @@ The web app and the worker must share the same `DATABASE_URL`, the same `REDIS_U
 - A Facebook account. Meta developer registration is built on it. There is no Instagram-only path.
 - An Instagram Business or Creator account. A personal account cannot be connected. Switch it in the Instagram app under Settings, Account type, if needed.
 - A [Resend](https://resend.com) account for login emails, with a verified sender domain. Login is email magic links only, so without this nobody can sign in.
-- Somewhere to host. The recommended setup, used throughout this guide, is Vercel for the web app and Railway for the worker plus Postgres and Redis. Both have free tiers that are enough to run this for a single account.
+- Somewhere to host. The recommended setup, used throughout this guide, is Vercel for the web app and Railway for the worker plus Postgres and Redis. Both have free tiers that are enough to run this for a single account. The other option is one always-on Mac running everything in Docker behind a Cloudflare tunnel, described in [Run it on a Mac](#run-it-on-a-mac).
 
 ## Hosting and your domain
 
@@ -76,9 +76,226 @@ DATABASE_URL="postgresql://...proxy.rlwy.net.../railway" npm run db:migrate
 3. Deploy. The build runs `prisma generate` before `next build`, so the Prisma client is generated even though it is gitignored.
 4. The daily token-refresh cron is wired up in `vercel.json`.
 
-Note on crons: Vercel's free plan allows each cron to run at most once per day. The repo's crons are set to daily for that reason. The comment polling reconciler does not use a Vercel cron; it runs inside the Railway worker on its own interval, so the free plan is not a constraint there.
+Note on crons: Vercel's free plan allows each cron to run at most once per day. The repo's crons are set to daily for that reason. The comment polling reconciler does not use a Vercel cron; it runs inside the Railway worker on its own interval, so the free plan is not a constraint there. Set `CRON_SECRET` to at least 32 characters: Vercel sends it as the bearer token on every cron call, and the cron routes refuse every request when it is unset or shorter.
 
 Optional custom domain: if you want `openreply.yoursite.com` instead of the Vercel URL, add it in Vercel under Domains and make it primary. Then update `NEXTAUTH_URL` and the two Meta URLs (Step 7 and Step 8 below) to the new domain, and update the worker's `NEXTAUTH_URL` too, or tracked links in DMs will point at the old domain.
+
+## Run it on a Mac
+
+This is the alternative to Vercel and Railway: the whole stack runs in Docker on one always-on Mac.
+It runs on the Mac first, with no public hostname.
+A Cloudflare named tunnel adds the public hostname later.
+The examples use `openreply.clipkit.cloud`; replace it with your own hostname.
+
+### What runs
+
+`compose.production.yml` is the production stack, and it is separate from the development file `docker-compose.yml`.
+The two files use different compose project names (`openreply-prod` and `openreply-dev`), so they never share containers or volumes.
+A checkout from before the development file had a project name runs it as `openreply`, which is a third name, so it cannot touch the production stack either.
+
+| Service | What it does |
+| --- | --- |
+| `postgres` | PostgreSQL 16, in the `openreply-prod_pgdata` volume. No host port. |
+| `redis` | Redis 7 with a password and append-only persistence. No host port. |
+| `migrate` | Runs `prisma migrate deploy` once per `up`, then exits. `web` and `worker` start only after it succeeds. |
+| `web` | `next start` on port 3000. Published on the Mac at `127.0.0.1:3555` only. Also joins the external `reels` network as `openreply-web`, so other local stacks can call it without leaving the Mac. |
+| `worker` | The DM worker, the Instagram polling reconciler and the YouTube reply poller. |
+| `cron` | Busybox `crond`. Calls the three cron routes on `web` over the internal network (schedule below). |
+| `cloudflared` | The tunnel. It starts only with the `tunnel` profile, so the rest of the stack runs before a tunnel exists. |
+
+`web`, `worker` and `migrate` share one image built from the `Dockerfile`.
+Migrations run when the stack starts, never while the image builds.
+
+Run the stack only from the checkout you keep.
+The build context, `.env` and the cron container's scripts all come from that directory, and after a reboot Docker restarts the containers from it.
+If that directory is deleted, the `cron` container restarts in a loop.
+
+The cron container runs these jobs, in UTC:
+
+| Route | Schedule | Why |
+| --- | --- | --- |
+| `attach-next-reel` | every 15 minutes | A "next reel" campaign should bind within minutes of the reel going live. The once-a-day limit only existed because of Vercel's free plan. |
+| `refresh-tokens` | 05:00 daily | Same time as `vercel.json`. |
+| `snapshot-followers` | 07:00 daily | Same time as `vercel.json`. |
+
+Each run writes one line to `docker compose -f compose.production.yml logs cron`.
+Busybox `crond` does not run jobs it missed while the Mac was off.
+
+### Who can reach what
+
+The public hostname reaches only `web`.
+The cron routes and the internal `/api/v1` API refuse any request that came through the tunnel, and they answer it with a 404.
+The app recognises tunnel traffic by the `Cf-Ray` and `Cf-Connecting-Ip` headers, which Cloudflare's edge adds to every request it forwards.
+A Cloudflare WAF rule blocks the same paths at the edge as a second layer (step 3 of the tunnel setup).
+The cron routes also require `CRON_SECRET` as the bearer token, and they refuse every request when it is unset or shorter than 32 characters.
+
+### Environment
+
+Add these to `.env` next to the variables in the [table below](#environment-variables):
+
+| Variable | Used by | Value |
+| --- | --- | --- |
+| `POSTGRES_PASSWORD` | postgres, and the database URL compose builds for the app | `openssl rand -hex 24`. Hex needs no URL encoding. |
+| `REDIS_PASSWORD` | redis, and the Redis URL compose builds for the app | `openssl rand -hex 24` |
+| `CRON_SECRET` | web, cron | `openssl rand -hex 32`. Required, at least 32 characters, with no fallback. |
+| `OPENREPLY_API_KEY` | web (`/api/v1`) | `openssl rand -hex 32`. At least 32 characters. The reel publisher sends the same value. |
+| `COMPOSE_PROFILES` | compose | Leave it unset until the tunnel exists. Then set it to `tunnel`, so `cloudflared` starts. |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | web, worker | Optional, for YouTube reply campaigns. See [YouTube reply campaigns](#youtube-reply-campaigns). |
+| `GOOGLE_REDIRECT_URI` | web | `http://127.0.0.1:3555/api/youtube/callback` on the Mac. |
+
+The tunnel token does not go in `.env`.
+Every variable in `.env` reaches the app containers, and only `cloudflared` needs the token.
+It goes in its own file, `.env.tunnel`, which git and the Docker build both ignore (step 1 of the tunnel setup).
+
+Keep `DATABASE_URL` and `REDIS_URL` pointing at localhost for `npm run dev`.
+`compose.production.yml` overrides both for the containers, using the two passwords above.
+
+`NEXTAUTH_URL` depends on whether the tunnel exists yet:
+
+- Before the tunnel, set `NEXTAUTH_URL=http://127.0.0.1:3555` and use the dashboard at that address, from a browser on the Mac.
+  Magic-link sign-in always returns to `NEXTAUTH_URL`, so a public hostname that nothing serves yet would make sign-in impossible.
+- After the tunnel, set `NEXTAUTH_URL=https://openreply.clipkit.cloud` and use the dashboard at the public hostname.
+
+### Before the tunnel exists
+
+On the Mac alone, the dashboard, YouTube reply campaigns and the reel publisher's `/api/v1` calls all work.
+Instagram works only in part, for two reasons:
+
+- Meta cannot reach the Mac, so comment webhooks do not arrive.
+  The worker's polling reconciler still finds new comments every 5 minutes (`COMMENT_POLL_INTERVAL_MS`).
+- Tracked links in DMs are built from `NEXTAUTH_URL`.
+  While it is `http://127.0.0.1:3555`, a DM that contains `{link}` sends the commenter a link that only this Mac can open.
+  So do not start an Instagram campaign whose DM has a link until the tunnel is up and `NEXTAUTH_URL` is the public hostname.
+
+### First start, and moving existing data in
+
+Do this once, in this order, from the checkout you keep.
+
+1. Stop the old deployment's background work first.
+   If the old worker keeps running, it and the Mac worker each keep their own `DmLog`, so every commenter gets two DMs or two public replies, and both refresh the same Instagram tokens.
+   - In Railway, remove the worker service, or scale it to zero.
+   - In Vercel, open the project's Settings, then Cron Jobs, and disable them.
+   Leave the Vercel web deployment up for now.
+   Meta still sends webhooks there and still checks the privacy, terms and data-deletion pages on that domain until you [point Meta at the new hostname](#point-meta-at-the-new-hostname).
+   The old deployment's comment webhooks are no longer acted on once its worker is gone, and the Mac's reconciler picks those comments up instead.
+
+2. Start PostgreSQL on its own:
+
+   ```bash
+   docker network inspect reels >/dev/null 2>&1 || docker network create reels
+   docker compose -f compose.production.yml up -d postgres
+   ```
+
+   The `openreply-prod_pgdata` volume is new, so PostgreSQL takes `POSTGRES_PASSWORD` from `.env` when it creates the database.
+
+3. Copy the real data in, before `migrate` or `web` ever run.
+   Start from an empty database, so the tables in the dump match the migration history in the dump:
+
+   ```bash
+   docker compose -f compose.production.yml exec -T postgres psql -U postgres -d postgres \
+     -c "DROP DATABASE IF EXISTS openreply WITH (FORCE);" -c "CREATE DATABASE openreply;"
+   ```
+
+   If the current data lives in a standalone local container named `openreply-postgres`:
+
+   ```bash
+   docker start openreply-postgres
+   docker exec openreply-postgres pg_dump -U postgres -d openreply --no-owner --no-acl > "$TMPDIR/openreply.sql"
+   docker stop openreply-postgres
+   docker compose -f compose.production.yml exec -T postgres psql -U postgres -d openreply < "$TMPDIR/openreply.sql"
+   ```
+
+   If the current data lives in a hosted database such as Neon, dump it with the `pg_dump` of the hosted server's major version, not the Mac's own.
+   A `pg_dump` older than the server refuses to run.
+   Check the version with `docker run --rm postgres:17 psql "<the hosted database URL>" -tAc 'show server_version'`, then use the matching image:
+
+   ```bash
+   docker run --rm postgres:17 pg_dump "<the hosted database URL>" --no-owner --no-acl > "$TMPDIR/openreply.sql"
+   docker compose -f compose.production.yml exec -T postgres psql -U postgres -d openreply < "$TMPDIR/openreply.sql"
+   ```
+
+   A dump from PostgreSQL 17 starts with `SET transaction_timeout = 0`, which PostgreSQL 16 rejects with one error.
+   That error is harmless, and the rest of the dump still loads.
+   Delete `$TMPDIR/openreply.sql` afterwards, because it holds every stored token in encrypted form and every commenter's data.
+
+4. `ENCRYPTION_KEY` in `.env` must be the key the old deployment used.
+   With any other key, every stored Instagram token fails to decrypt.
+
+5. Start everything:
+
+   ```bash
+   docker compose -f compose.production.yml up -d --build
+   ```
+
+   This builds the image, applies any pending migrations, and starts the rest.
+   Check it from the Mac with `curl -s 127.0.0.1:3555/api/health`.
+   Remove the old standalone container only after the dashboard shows your campaigns: `docker rm openreply-postgres`.
+
+To update later, pull the code and run the same `up -d --build` command.
+
+### Cloudflare tunnel
+
+The tunnel is remotely managed and runs with its token, so its public hostname is configured in the Cloudflare dashboard, not in a local file.
+
+1. In Zero Trust, open Networks, then Tunnels, then Create a tunnel.
+   Choose Cloudflared and name it `openreply`.
+   Create `.env.tunnel` next to `.env` with one line, `TUNNEL_TOKEN=<the token>`, using an editor so the token stays out of your shell history.
+   Then run `chmod 600 .env.tunnel`, and add `COMPOSE_PROFILES=tunnel` to `.env`.
+2. Add a public hostname: `openreply.clipkit.cloud`, with an empty path, service type `HTTP`, and URL `web:3000`.
+3. Block the internal paths at the edge.
+   In the `clipkit.cloud` zone, open Security, then WAF, then Custom rules, and add a rule named "openreply internal paths".
+   Use this expression, with the action Block:
+   ```
+   (http.host eq "openreply.clipkit.cloud" and (starts_with(lower(http.request.uri.path), "/api/v1") or starts_with(lower(http.request.uri.path), "/api/cron")))
+   ```
+   The expression has no trailing slash and lowercases the path, so `/api/v1` and `/API/V1/` are blocked too.
+   A public hostname cannot return a status code on its own, so the block lives in the WAF.
+   The app refuses tunnel traffic on those paths anyway, so this rule is a second layer, not the only one.
+4. In the same zone, open Security, then Bots, and check that Bot Fight Mode is off.
+   Bot Fight Mode can challenge Meta's webhook requests, and on the free plan no WAF rule can exempt them, so webhooks would fail without any error in openreply.
+5. Set `NEXTAUTH_URL=https://openreply.clipkit.cloud` in `.env`, then apply both changes:
+
+   ```bash
+   docker compose -f compose.production.yml up -d
+   ```
+
+   Compose recreates `web` and `worker` with the new `NEXTAUTH_URL` and starts `cloudflared`.
+   Check that `https://openreply.clipkit.cloud/login` loads, and sign in there from now on.
+
+### Point Meta at the new hostname
+
+Do this once the tunnel is up.
+All of it is in the Meta app dashboard (Steps 7 to 9 below describe the same pages).
+
+1. OAuth redirect (Step 7): add `https://openreply.clipkit.cloud/api/instagram/callback`.
+   Keep the old one listed until the old deployment is gone.
+2. Webhook (Step 8): set the callback URL to `https://openreply.clipkit.cloud/api/webhook`.
+   Paste `WEBHOOK_VERIFY_TOKEN` from `.env` into the verify-token field and click Verify and save.
+   This only succeeds while the tunnel is running.
+3. Still in Step 8, check that the `comments` field is still subscribed.
+   Then click Test next to `comments`, then Send to My Server, and check that a row appears in the `WebhookEvent` table.
+4. Publish page (Step 9): change the privacy policy, terms of service and data deletion URLs to `https://openreply.clipkit.cloud/privacy`, `/terms` and `/data-deletion`.
+   Meta checks these URLs, and if they stop loading, it can restrict the app.
+5. Check that the app is still in Live mode.
+   In Development mode, Meta delivers only the console's Test events.
+6. Only now delete the old deployment: the Vercel project and the Railway services.
+   Remove the old OAuth redirect from Step 7 too.
+
+### Keep the Mac running
+
+If the Mac sleeps or is off, every service stops, webhooks fail, and `snapshot-followers` loses that day's follower count for good.
+
+- In System Settings, open Energy (or Battery, then Options) and turn on "Prevent automatic sleeping when the display is off".
+  Turn on "Start up automatically after a power failure" too, where the Mac offers it.
+- A MacBook sleeps when its lid closes, unless it has power and an external display.
+  Keep the lid open.
+- In Docker Desktop's settings, turn on starting Docker Desktop when you sign in.
+
+Docker Desktop starts only after a user signs in, not when the Mac boots.
+After a restart or a power cut, every service stays down until someone signs in.
+To bring the stack back without anyone there, turn on automatic sign-in in System Settings, then Users and Groups.
+macOS does not allow automatic sign-in while FileVault is on, so this is a choice between disk encryption and coming back on its own.
+Once Docker Desktop is running, every service except `migrate` has `restart: unless-stopped`, so the stack comes back by itself.
 
 ## Environment variables
 
@@ -88,7 +305,7 @@ Copy `.env.example` to `.env` for local work, or set these in Vercel and Railway
 | --- | --- |
 | `NEXTAUTH_URL` | Your public URL. Your Vercel domain in production, your tunnel URL locally. |
 | `NEXTAUTH_SECRET` | Random secret. `openssl rand -base64 32` |
-| `CRON_SECRET` | Random secret protecting the token-refresh cron. |
+| `CRON_SECRET` | Random secret protecting the cron routes. `openssl rand -hex 32`. Required: the cron routes refuse every request when it is unset or shorter than 32 characters. |
 | `ENCRYPTION_KEY` | 32-byte hex. `openssl rand -hex 32`. Encrypts Instagram tokens. Identical across web and worker. |
 | `DATABASE_URL` | PostgreSQL connection string. Public Railway URL on Vercel; internal on the worker. |
 | `REDIS_URL` | Redis connection string. Must support blocking commands, so an HTTP-only Redis will not work with BullMQ. |
@@ -108,7 +325,55 @@ Optional, for tuning the polling reconciler (defaults are fine to start):
 | --- | --- | --- |
 | `COMMENT_POLL_INTERVAL_MS` | `300000` | How often the worker sweeps for missed comments (5 min). |
 | `COMMENT_POLL_MAX_PER_SWEEP` | `30` | Max new comments each campaign acts on per sweep. Keep it conservative; higher gets closer to Instagram's rate limits. |
-| `COMMENT_POLL_LOOKBACK_HOURS` | `72` | How far back a sweep considers comments. |
+| `COMMENT_POLL_LOOKBACK_HOURS` | `72` | How far back a sweep considers comments. YouTube campaigns use it too. |
+
+Optional, for YouTube reply campaigns:
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | none | The Google OAuth client. Without them the Connect YouTube button reports the missing names. |
+| `GOOGLE_REDIRECT_URI` | none | Where Google returns after sign-in. A loopback address for a Desktop client. |
+| `YOUTUBE_POLL_INTERVAL_MS` | `300000` | How often the worker's YouTube sweep runs (5 min). Each campaign also has its own cadence by age. |
+| `YOUTUBE_DAILY_QUOTA_CAP` | `8000` | The YouTube Data API units openreply may use per day, out of the project's 10,000. |
+| `YOUTUBE_MAX_REPLIES_PER_SWEEP` | `20` | Max replies one sweep sends across all campaigns (50 units each). |
+
+## YouTube reply campaigns
+
+YouTube has no DMs and no comment webhooks.
+A YouTube campaign therefore replies publicly to matching comments on one video, and the worker finds new comments by polling.
+YouTube campaigns are created by the reel publisher through `POST /api/v1/campaigns`.
+The dashboard shows them, pauses them and deletes them, but it does not create or edit them.
+
+### Google client
+
+Use a Google OAuth client of type "Desktop app" with the YouTube Data API v3 enabled.
+The reel publisher's client works, and sharing it costs nothing extra in setup.
+Keep the client's publishing status "In production", or Google expires its refresh tokens after 7 days.
+A Desktop client accepts any `http://127.0.0.1:<port>/<path>` redirect, so no change is needed in Google Cloud Console.
+Set `GOOGLE_REDIRECT_URI=http://127.0.0.1:3555/api/youtube/callback` on the Mac.
+
+### Connect a channel
+
+Open Settings, then YouTube, then Connect YouTube, from a browser on the Mac itself.
+Google returns the browser to `127.0.0.1:3555`, which no other device can reach.
+After sign-in, openreply sends you back to `NEXTAUTH_URL`.
+Connecting the same Google account here and in the publisher gives each its own refresh token, and neither revokes the other.
+
+### Quota
+
+Google gives a project 10,000 units a day and resets the count at midnight Pacific time.
+A comment list page costs 1 unit and a reply costs 50.
+openreply stops at `YOUTUBE_DAILY_QUOTA_CAP`, 8,000 by default.
+If the publisher shares the Google project, the remaining 2,000 units cover one upload a day (about 1,750 units).
+New campaigns are polled every 5 minutes for 3 days, then hourly until 30 days, then every 6 hours, so listing stays cheap as campaigns pile up.
+When the cap is reached, one warning appears in the operational events and replies resume after midnight Pacific.
+
+### Spam filters
+
+Templated replies on every comment can be held by YouTube's spam filters.
+Each comment gets the reply text used least so far on that campaign, and each sweep sends at most `YOUTUBE_MAX_REPLIES_PER_SWEEP` replies.
+A reply that fails is tried up to 3 times, and the newest failure shows on the campaign as "Last failed reply".
+If Google rejects the channel's refresh token, Settings shows the channel as needing to be connected again, and its campaigns pause until it is.
 
 ## The Meta app
 
@@ -215,13 +480,15 @@ If you want to inspect where a comment stopped, the Postgres tables tell you: `W
 
 ## Local development
 
-You need Postgres and Redis. The included `docker-compose.yml` starts both:
+You need Postgres and Redis. The included `docker-compose.yml` starts both, on `127.0.0.1` only:
 
 ```bash
-docker-compose up -d
+docker compose up -d
 npm run db:generate
 npm run db:migrate
 ```
+
+This file is for development only. Its compose project is `openreply-dev`, so its containers and volumes never touch the production stack in `compose.production.yml` (see [Run it on a Mac](#run-it-on-a-mac)).
 
 Or install them natively (macOS):
 

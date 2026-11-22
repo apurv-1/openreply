@@ -5,7 +5,8 @@
  *
  * Clicking a campaign opens this read-only view: a summary of the automation
  * on the left, and Insights / Preview tabs on the right. Edit and Stop/Resume
- * live in the top bar.
+ * live in the top bar. A YouTube campaign has no DM and is created by the
+ * publisher, so it gets its own read-only panel with only the pause toggle.
  */
 
 import { useEffect, useState } from "react";
@@ -15,6 +16,7 @@ import CampaignPreview, { type PreviewTab } from "@/components/campaign-preview"
 
 interface Campaign {
   id: string;
+  platform: "INSTAGRAM" | "YOUTUBE";
   name: string;
   postId: string | null;
   postUrl: string | null;
@@ -22,7 +24,7 @@ interface Campaign {
   matchAnyPost: boolean;
   keywords: string[];
   matchAnyWord: boolean;
-  dmMessage: string;
+  dmMessage: string | null;
   openingDmEnabled: boolean;
   openingDmMessage: string | null;
   openingDmButtonLabel: string | null;
@@ -36,8 +38,10 @@ interface Campaign {
   publicReplyMessage: string | null;
   publicReplyMessages: string[];
   isActive: boolean;
-  instagramAccountId: string;
-  instagramAccount: { username: string };
+  instagramAccountId: string | null;
+  instagramAccount: { username: string } | null;
+  youtubeChannel: { title: string; channelId: string } | null;
+  lastReplyError: string | null;
   trackedLinks?: { destinationUrl: string; label?: string | null }[];
   analytics: {
     sent: number;
@@ -77,7 +81,8 @@ export default function CampaignDetailPage() {
   }, [id]);
 
   useEffect(() => {
-    if (!campaign) return;
+    // YouTube campaigns have no Instagram profile or posts to fetch.
+    if (!campaign || campaign.platform !== "INSTAGRAM") return;
     const acct = campaign.instagramAccountId;
     fetch(`/api/instagram/profile?instagramAccountId=${acct}`)
       .then((r) => r.json())
@@ -133,6 +138,16 @@ export default function CampaignDetailPage() {
           Back to campaigns
         </button>
       </div>
+    );
+  }
+
+  if (campaign.platform === "YOUTUBE") {
+    return (
+      <YouTubeCampaignDetail
+        campaign={campaign}
+        busy={busy}
+        onToggle={toggleActive}
+      />
     );
   }
 
@@ -236,7 +251,7 @@ export default function CampaignDetailPage() {
         )}
 
         <Summary title="And then, they will get a DM">
-          <FieldBox>{campaign.dmMessage}</FieldBox>
+          <FieldBox>{campaign.dmMessage ?? ""}</FieldBox>
           {hasLink && (
             <FieldBox>{campaign.linkButtonLabel || "Open link"}</FieldBox>
           )}
@@ -298,7 +313,7 @@ export default function CampaignDetailPage() {
           <CampaignPreview
             tab={previewTab}
             onTabChange={setPreviewTab}
-            username={campaign.instagramAccount.username}
+            username={campaign.instagramAccount?.username ?? ""}
             avatarUrl={avatarUrl}
             postThumb={postThumb}
             caption=""
@@ -308,7 +323,7 @@ export default function CampaignDetailPage() {
             openingDmEnabled={campaign.openingDmEnabled}
             openingDmMessage={campaign.openingDmMessage ?? ""}
             openingDmButtonLabel={campaign.openingDmButtonLabel ?? ""}
-            revealMessage={campaign.dmMessage}
+            revealMessage={campaign.dmMessage ?? ""}
             hasLink={hasLink}
             linkButtonLabel={campaign.linkButtonLabel ?? "Open link"}
             hasSecondLink={hasSecondLink}
@@ -326,6 +341,130 @@ export default function CampaignDetailPage() {
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+function YouTubeCampaignDetail({
+  campaign,
+  busy,
+  onToggle,
+}: {
+  campaign: Campaign;
+  busy: boolean;
+  onToggle: () => void;
+}) {
+  const videoUrl =
+    campaign.postUrl ??
+    (campaign.postId ? `https://www.youtube.com/watch?v=${campaign.postId}` : null);
+
+  return (
+    <div className="mx-auto max-w-2xl space-y-6">
+      <Link href="/campaigns" className="text-sm text-muted hover:text-foreground">
+        &larr; Campaigns
+      </Link>
+
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex min-w-0 items-center gap-2">
+          <h1 className="truncate text-lg font-semibold">{campaign.name}</h1>
+          <span
+            className={`shrink-0 rounded px-2 py-0.5 text-xs font-semibold ${
+              campaign.isActive
+                ? "bg-success/10 text-success"
+                : "bg-zinc-500/10 text-zinc-400"
+            }`}
+          >
+            {campaign.isActive ? "LIVE" : "Paused"}
+          </span>
+        </div>
+        <button
+          onClick={onToggle}
+          disabled={busy}
+          className={`rounded border px-3 py-1.5 text-sm disabled:opacity-50 ${
+            campaign.isActive
+              ? "border-error/30 text-error hover:bg-error/10"
+              : "border-success/30 text-success hover:bg-success/10"
+          }`}
+        >
+          {campaign.isActive ? "Stop" : "Resume"}
+        </button>
+      </div>
+
+      <Summary title="When someone comments on">
+        <div className="flex items-center gap-3">
+          {campaign.postId && (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img
+              src={`https://i.ytimg.com/vi/${campaign.postId}/mqdefault.jpg`}
+              alt="Video"
+              className="h-14 w-24 rounded object-cover"
+            />
+          )}
+          <div className="min-w-0 text-sm">
+            <p className="text-foreground">
+              YouTube · {campaign.youtubeChannel?.title ?? "Channel"}
+            </p>
+            {videoUrl && (
+              <a
+                href={videoUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="text-xs text-accent hover:underline"
+              >
+                Open video
+              </a>
+            )}
+          </div>
+        </div>
+      </Summary>
+
+      <Summary title="And this comment has">
+        <FieldBox>
+          {campaign.matchAnyWord
+            ? "Any comment"
+            : campaign.keywords.join(", ") || "No keywords"}
+        </FieldBox>
+      </Summary>
+
+      <Summary
+        title={`They get one of these public replies (${campaign.publicReplyMessages.length})`}
+      >
+        <p className="text-xs text-muted">
+          Each comment gets the reply used least so far, so no reply repeats
+          until every other one has been used as often.
+        </p>
+        <ol className="space-y-1.5">
+          {campaign.publicReplyMessages.map((m, i) => (
+            <li key={i}>
+              <FieldBox>{m}</FieldBox>
+            </li>
+          ))}
+        </ol>
+      </Summary>
+
+      <div className="grid grid-cols-2 gap-4">
+        <div className="panel rounded p-4">
+          <p className="text-sm text-muted">Replied</p>
+          <p className="mt-1 text-2xl font-semibold text-foreground">
+            {campaign.analytics.sent}
+          </p>
+        </div>
+        <div className="panel rounded p-4">
+          <p className="text-sm text-muted">Failed</p>
+          <p className="mt-1 text-2xl font-semibold text-foreground">
+            {campaign.analytics.failed}
+          </p>
+        </div>
+      </div>
+
+      {campaign.lastReplyError && (
+        <div className="rounded border border-error/20 bg-error/10 p-4 text-sm text-error">
+          <p className="font-semibold">Last failed reply</p>
+          <p className="mt-1 break-words font-mono text-xs opacity-90">
+            {campaign.lastReplyError}
+          </p>
+        </div>
+      )}
     </div>
   );
 }

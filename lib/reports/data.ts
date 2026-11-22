@@ -42,6 +42,7 @@ export async function getCampaignReportBySlug(shareSlug: string) {
       createdAt: true,
       updatedAt: true,
       reportShareSlug: true,
+      platform: true,
       workspace: {
         select: {
           name: true,
@@ -64,7 +65,12 @@ export async function getCampaignReportBySlug(shareSlug: string) {
     },
   });
 
-  if (!automation || !automation.reportShareSlug) {
+  // YouTube campaigns send no DMs, so there are no DM metrics to report.
+  if (
+    !automation ||
+    !automation.reportShareSlug ||
+    automation.platform !== "INSTAGRAM"
+  ) {
     return null;
   }
 
@@ -165,7 +171,7 @@ export async function getCampaignReportBySlug(shareSlug: string) {
       isActive: automation.isActive,
       createdAt: automation.createdAt,
       updatedAt: automation.updatedAt,
-      instagramUsername: automation.instagramAccount.username,
+      instagramUsername: automation.instagramAccount?.username ?? "",
     },
     metrics: {
       sent: statusSummary.sent,

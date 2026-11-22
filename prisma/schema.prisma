@@ -78,6 +78,7 @@ model Workspace {
   members           WorkspaceMember[]
   invitations       WorkspaceInvitation[]
   instagramAccounts InstagramAccount[]
+  youtubeChannels   YouTubeChannel[]
   automations       Automation[]
   dmLogs            DmLog[]
   trackedLinks      TrackedLink[]
@@ -165,10 +166,36 @@ model FollowerSnapshot {
   @@index([instagramAccountId, date])
 }
 
+/// A YouTube channel connected through Google OAuth. Workspace-owned, one row
+/// per channel. Campaigns on it reply publicly to comments; YouTube has no DMs.
+model YouTubeChannel {
+  id           String   @id @default(cuid())
+  workspaceId  String
+  channelId    String   @unique
+  title        String
+  /// Encrypted with encryptToken (lib/meta/oauth.ts).
+  refreshToken String
+  scope        String
+  /// Set when Google rejects the refresh token (invalid_grant); cleared on reconnect.
+  tokenError   String?
+  connectedAt  DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  workspace   Workspace    @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  automations Automation[]
+
+  @@index([workspaceId])
+}
+
 model Automation {
   id                 String   @id @default(cuid())
   workspaceId        String
-  instagramAccountId String
+  /// INSTAGRAM campaigns have an Instagram account and a DM. YOUTUBE campaigns
+  /// have a YouTube channel and only reply publicly. A CHECK constraint in the
+  /// database (Automation_platform_target_check) enforces this.
+  platform           Platform @default(INSTAGRAM)
+  instagramAccountId String?
+  youtubeChannelId   String?
 
   name           String
   goal           String?
@@ -178,7 +205,7 @@ model Automation {
   matchAnyPost   Boolean @default(false)
   keywords       String[]
   matchAnyWord   Boolean @default(false)
-  dmMessage      String
+  dmMessage      String?
   openingDmEnabled     Boolean @default(false)
   openingDmMessage     String?
   openingDmButtonLabel String?
@@ -200,13 +227,16 @@ model Automation {
   updatedAt DateTime @updatedAt
 
   workspace        Workspace        @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
-  instagramAccount InstagramAccount @relation(fields: [instagramAccountId], references: [id], onDelete: Cascade)
+  instagramAccount InstagramAccount? @relation(fields: [instagramAccountId], references: [id], onDelete: Cascade)
+  youtubeChannel   YouTubeChannel?   @relation(fields: [youtubeChannelId], references: [id], onDelete: Cascade)
   dmLogs           DmLog[]
   trackedLinks     TrackedLink[]
   linkClicks       LinkClick[]
+  youtubeReplyLogs YouTubeReplyLog[]
 
   @@index([workspaceId])
   @@index([instagramAccountId])
+  @@index([youtubeChannelId])
   @@index([postId])
 }
 
@@ -231,6 +261,11 @@ model DmLog {
   // retries; a DM failure never blocks or re-posts the public reply.
   publicReplySentAt DateTime?
   publicReplyError  String?
+  /// The public reply template chosen for this comment by rotation
+  /// (lib/campaigns/reply-rotation.ts), before {username} and {link} are
+  /// filled in. Recorded before the reply is sent, so a retry posts the same
+  /// text and usage counts stay true.
+  publicReplyText   String?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -244,6 +279,33 @@ model DmLog {
   @@index([automationId])
   @@index([instagramAccountId])
   @@index([status])
+}
+
+/// One public reply to one YouTube comment. DmLog is not reused: it requires an
+/// Instagram account, a commenter IGSID and a DM status, none of which exist
+/// for a YouTube reply.
+model YouTubeReplyLog {
+  id              String             @id @default(cuid())
+  automationId    String
+  commentId       String
+  authorChannelId String?
+  authorName      String?
+  commentText     String
+  matchedKeyword  String?
+  /// The reply template chosen by rotation, before {username} is filled in.
+  /// Recorded before the reply is sent, so a retry posts the same text.
+  replyText       String
+  replyId         String?
+  status          YouTubeReplyStatus @default(PENDING)
+  attempts        Int                @default(0)
+  error           String?
+  createdAt       DateTime           @default(now())
+  updatedAt       DateTime           @updatedAt
+
+  automation Automation @relation(fields: [automationId], references: [id], onDelete: Cascade)
+
+  @@unique([automationId, commentId])
+  @@index([automationId, status])
 }
 
 // Every comment the system has seen, from either the webhook or the polling
@@ -336,6 +398,17 @@ model OperationalEvent {
   @@index([source])
   @@index([level])
   @@index([createdAt])
+}
+
+enum Platform {
+  INSTAGRAM
+  YOUTUBE
+}
+
+enum YouTubeReplyStatus {
+  PENDING
+  SENT
+  FAILED
 }
 
 enum WorkspaceRole {

@@ -34,6 +34,7 @@ const baseAutomation = {
   createdAt: new Date("2026-05-01T00:00:00.000Z"),
   updatedAt: new Date("2026-05-20T00:00:00.000Z"),
   reportShareSlug: "report_123",
+  platform: "INSTAGRAM",
   workspace: {
     name: "Acme Studio",
   },
@@ -103,6 +104,16 @@ describe("campaign reports", () => {
     });
     expect(report?.daily).toHaveLength(7);
     expect("dmMessage" in (report?.campaign ?? {})).toBe(false);
+  });
+
+  it("returns null for a YouTube campaign, which has no DM metrics", async () => {
+    mockPrisma.automation.findFirst.mockResolvedValueOnce({
+      ...baseAutomation,
+      platform: "YOUTUBE",
+      instagramAccount: null,
+    });
+
+    await expect(getCampaignReportBySlug("report_123")).resolves.toBeNull();
   });
 
   it("returns null when a report slug is missing or disabled", async () => {

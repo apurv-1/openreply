@@ -27,11 +27,18 @@ export async function GET(request: NextRequest, { params }: RedirectRouteProps) 
     return NextResponse.redirect(new URL("/", request.url), { status: 302 });
   }
 
+  // Tracked links only exist on Instagram campaigns, which always have an
+  // account. This guard only satisfies the nullable column type.
+  const { instagramAccountId } = trackedLink.automation;
+  if (instagramAccountId === null) {
+    return NextResponse.redirect(trackedLink.destinationUrl, { status: 302 });
+  }
+
   await prisma.linkClick.create({
     data: {
       workspaceId: trackedLink.workspaceId,
       automationId: trackedLink.automationId,
-      instagramAccountId: trackedLink.automation.instagramAccountId,
+      instagramAccountId,
       trackedLinkId: trackedLink.id,
       ipHash: hashClickIp(getRequestIp(request)),
       userAgent: request.headers.get("user-agent"),

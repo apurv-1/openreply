@@ -1,0 +1,14 @@
+.git
+node_modules
+.next
+app/generated
+coverage
+# Secrets never enter the image: env files at any depth, Vercel's pulled env, and keys.
+**/.env
+**/.env.*
+!.env.example
+.vercel
+**/.vercel
+**/*.pem
+docs
+__tests__

@@ -20,6 +20,7 @@ For the step-by-step setup, see [setup.md](setup.md).
 | Tests | Vitest 4 |
 | Worker runtime | `tsx` (runs `worker/dm-worker.ts`) |
 | Instagram | Official Meta Graph API (Instagram Login) |
+| YouTube | YouTube Data API v3 (Google OAuth), public comment replies only |
 
 ## Runtime — two processes, two datastores
 
@@ -51,6 +52,14 @@ worker + Postgres + Redis) are covered in [setup.md](setup.md).
 | Login email | Resend | Free (3k emails/mo) |
 | Instagram API | Meta app with Instagram Login | Free |
 
+## Self-hosted on a Mac
+
+The alternative to the free services above is one always-on Mac.
+`compose.production.yml` runs Postgres, Redis, a one-shot migration, the web app, the worker, a cron container and a Cloudflare named tunnel in Docker.
+The web app is published on `127.0.0.1:3555` only, and the tunnel gives it a public hostname.
+The cron routes and `/api/v1` refuse any request that came through the tunnel.
+The steps are in [setup.md](setup.md#run-it-on-a-mac).
+
 ## Environment variables
 
 Names only — values live in `.env` (gitignored) or the host's env settings, never
@@ -59,4 +68,11 @@ in the repo. Full descriptions are in [setup.md](setup.md#environment-variables)
 `NEXTAUTH_URL`, `NEXTAUTH_SECRET`, `CRON_SECRET`, `ENCRYPTION_KEY`, `DATABASE_URL`,
 `REDIS_URL`, `RESEND_API_KEY`, `EMAIL_FROM`, `META_GRAPH_API_VERSION`,
 `INSTAGRAM_APP_ID`, `INSTAGRAM_APP_SECRET`, `FACEBOOK_APP_SECRET`,
-`WEBHOOK_VERIFY_TOKEN`.
+`WEBHOOK_VERIFY_TOKEN`, `OPENREPLY_API_KEY`.
+
+For YouTube reply campaigns: `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`,
+`GOOGLE_REDIRECT_URI`, and optionally `YOUTUBE_POLL_INTERVAL_MS`,
+`YOUTUBE_DAILY_QUOTA_CAP` and `YOUTUBE_MAX_REPLIES_PER_SWEEP`.
+
+On a Mac, `compose.production.yml` also reads `POSTGRES_PASSWORD`, `REDIS_PASSWORD`
+and `COMPOSE_PROFILES` from `.env`, and the tunnel's `TUNNEL_TOKEN` from `.env.tunnel`.

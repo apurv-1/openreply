@@ -4,13 +4,40 @@
  * Tests signature verification and comment event parsing.
  */
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { NextRequest } from "next/server";
 import {
   verifyWebhookSignature,
   parseCommentEvents,
   parseReadEvents,
 } from "../lib/meta/webhook";
 import { createHmac } from "crypto";
+
+const { mockOperationalEventCreate, redisCounts } = vi.hoisted(() => ({
+  mockOperationalEventCreate: vi.fn(),
+  redisCounts: new Map<string, number>(),
+}));
+
+vi.mock("@/lib/db/client", () => ({
+  prisma: { operationalEvent: { create: mockOperationalEventCreate } },
+}));
+
+vi.mock("@/lib/queue/client", () => ({
+  getDMQueue: vi.fn(),
+  POSTBACK_JOB_NAME: "process-postback",
+  getRedisConnection: () => ({
+    incr: async (key: string) => {
+      const next = (redisCounts.get(key) ?? 0) + 1;
+      redisCounts.set(key, next);
+      return next;
+    },
+    expire: async () => 1,
+  }),
+}));
+
+vi.mock("@/app/generated/prisma/client", () => ({ Prisma: {} }));
+
+import { POST } from "../app/api/webhook/route";
 
 // Mock the environment variable
 beforeEach(() => {
@@ -337,5 +364,37 @@ describe("parseReadEvents", () => {
     };
 
     expect(parseReadEvents(payload)).toHaveLength(0);
+  });
+});
+
+describe("POST /api/webhook with an invalid signature", () => {
+  beforeEach(() => {
+    redisCounts.clear();
+    mockOperationalEventCreate.mockReset();
+    mockOperationalEventCreate.mockResolvedValue({});
+    // Pin the clock so the 50 requests cannot straddle a window boundary.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-11-22T10:01:00Z"));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("logs one OperationalEvent for 50 unsigned POSTs in one window", async () => {
+    for (let i = 0; i < 50; i++) {
+      const response = await POST(
+        new NextRequest("http://web:3000/api/webhook", {
+          method: "POST",
+          body: JSON.stringify({ object: "instagram", attempt: i }),
+        })
+      );
+      expect(response.status).toBe(401);
+    }
+
+    expect(mockOperationalEventCreate).toHaveBeenCalledTimes(1);
+    expect(mockOperationalEventCreate.mock.calls[0][0].data.message).toMatch(
+      /first in this 10-minute window/
+    );
   });
 });

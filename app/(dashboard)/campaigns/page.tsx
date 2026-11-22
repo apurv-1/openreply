@@ -14,6 +14,7 @@ import { readCache, writeCache } from "@/lib/client-cache";
 
 interface Campaign {
   id: string;
+  platform: "INSTAGRAM" | "YOUTUBE";
   name: string;
   goal: string | null;
   postId: string | null;
@@ -22,7 +23,8 @@ interface Campaign {
   matchAnyPost: boolean;
   keywords: string[];
   matchAnyWord: boolean;
-  dmMessage: string;
+  // Null on YouTube campaigns, which only reply publicly.
+  dmMessage: string | null;
   openingDmEnabled: boolean;
   openingDmMessage: string | null;
   openingDmButtonLabel: string | null;
@@ -34,16 +36,24 @@ interface Campaign {
   followPromptButtonLabel: string | null;
   isActive: boolean;
   wholeWordMatch: boolean;
-  instagramAccountId: string;
+  instagramAccountId: string | null;
   instagramAccount: {
     username: string;
     instagramId: string;
-  };
+  } | null;
+  youtubeChannel: {
+    title: string;
+    channelId: string;
+  } | null;
   reportShareSlug: string | null;
   reportShareEnabled: boolean;
   reportUrl: string | null;
   createdAt: string;
-  _count: { dmLogs: number };
+  _count: { dmLogs: number; youtubeReplyLogs: number };
+  // Comments handled: DM logs on Instagram, reply logs on YouTube.
+  runs: number;
+  // The newest failed YouTube reply's error, so a spam hold is visible.
+  lastReplyError: string | null;
   trackedLinks: Array<{
     id: string;
     slug: string;
@@ -127,8 +137,13 @@ export default function CampaignsPage() {
     if (automations.length === 0) return;
     let cancelled = false;
     const accountIds = Array.from(
-      new Set(automations.map((a) => a.instagramAccountId))
+      new Set(
+        automations
+          .map((a) => a.instagramAccountId)
+          .filter((id): id is string => id !== null)
+      )
     ).sort();
+    if (accountIds.length === 0) return;
     const cacheKey = `ig-media:${accountIds.join(",")}`;
 
     const cached = readCache<{
@@ -295,7 +310,8 @@ export default function CampaignsPage() {
     return (
       a.name.toLowerCase().includes(query) ||
       a.keywords.some((k) => k.toLowerCase().includes(query)) ||
-      a.dmMessage.toLowerCase().includes(query)
+      (a.dmMessage ?? "").toLowerCase().includes(query) ||
+      a.publicReplyMessages.some((m) => m.toLowerCase().includes(query))
     );
   });
 
@@ -389,7 +405,15 @@ export default function CampaignsPage() {
       {/* Campaign cards */}
       <div className="space-y-3">
         {filtered.map((auto) => {
-          const videoUrl = auto.postId ? videos[auto.postId] : undefined;
+          const isYouTube = auto.platform === "YOUTUBE";
+          const videoUrl =
+            auto.postId && !isYouTube ? videos[auto.postId] : undefined;
+          // YouTube thumbnails have a fixed public URL, so no API call is needed.
+          const thumbnail = auto.postId
+            ? isYouTube
+              ? `https://i.ytimg.com/vi/${auto.postId}/mqdefault.jpg`
+              : thumbnails[auto.postId]
+            : undefined;
           return (
           <div
             key={auto.id}
@@ -397,7 +421,7 @@ export default function CampaignsPage() {
             className="panel rounded p-4 hover:border-border-hover transition-all cursor-pointer"
           >
             <div className="flex items-start justify-between gap-4">
-              {auto.postId && thumbnails[auto.postId] && (
+              {thumbnail && (
                 videoUrl ? (
                   <button
                     type="button"
@@ -410,7 +434,7 @@ export default function CampaignsPage() {
                   >
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img
-                      src={thumbnails[auto.postId]}
+                      src={thumbnail}
                       alt="Campaign reel"
                       className="w-12 h-12 rounded object-cover border border-border hover:border-border-hover"
                       onError={(e) => {
@@ -428,7 +452,7 @@ export default function CampaignsPage() {
                   >
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img
-                      src={thumbnails[auto.postId]}
+                      src={thumbnail}
                       alt="Campaign post"
                       className="w-12 h-12 rounded object-cover border border-border"
                       onError={(e) => {
@@ -442,7 +466,9 @@ export default function CampaignsPage() {
                 <div className="flex items-center gap-2 mb-2">
                   <h3 className="text-sm font-semibold truncate">{auto.name}</h3>
                   <span className="shrink-0 rounded-full border border-border px-2 py-0.5 text-xs text-muted">
-                    @{auto.instagramAccount.username}
+                    {auto.youtubeChannel
+                      ? `YouTube · ${auto.youtubeChannel.title}`
+                      : `@${auto.instagramAccount?.username ?? ""}`}
                   </span>
                   <span
                     className={`text-xs px-2 py-0.5 rounded-full font-medium ${
@@ -482,27 +508,48 @@ export default function CampaignsPage() {
                   ))}
                 </div>
 
-                {/* DM preview */}
-                <p className="text-sm text-muted truncate">&ldquo;{auto.dmMessage}&rdquo;</p>
+                {/* DM preview, or the first public reply on YouTube */}
+                <p className="text-sm text-muted truncate">
+                  &ldquo;{auto.dmMessage ?? auto.publicReplyMessages[0] ?? ""}&rdquo;
+                </p>
 
                 {/* Stats */}
-                <div className="flex flex-wrap items-center gap-x-4 gap-y-2 mt-3 text-xs text-zinc-500">
-                  <span className="font-medium text-foreground">
-                    {auto._count.dmLogs} runs
-                  </span>
-                  <span>·</span>
-                  <span className="font-medium text-foreground">
-                    {auto.analytics.ctr}% CTR
-                  </span>
-                  <span>·</span>
-                  <span>{auto.analytics.sent} sent</span>
-                  <span>·</span>
-                  <span>{auto.analytics.skipped} skipped</span>
-                  <span>·</span>
-                  <span>{auto.analytics.failed} failed</span>
-                  <span>·</span>
-                  <span>{auto.analytics.clicks} clicks</span>
-                </div>
+                {isYouTube ? (
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-2 mt-3 text-xs text-zinc-500">
+                    <span className="font-medium text-foreground">
+                      {auto.runs} runs
+                    </span>
+                    <span>·</span>
+                    <span>{auto.analytics.sent} replied</span>
+                    <span>·</span>
+                    <span>{auto.analytics.failed} failed</span>
+                    <span>·</span>
+                    <span>{auto.publicReplyMessages.length} replies in rotation</span>
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-2 mt-3 text-xs text-zinc-500">
+                    <span className="font-medium text-foreground">
+                      {auto.runs} runs
+                    </span>
+                    <span>·</span>
+                    <span className="font-medium text-foreground">
+                      {auto.analytics.ctr}% CTR
+                    </span>
+                    <span>·</span>
+                    <span>{auto.analytics.sent} sent</span>
+                    <span>·</span>
+                    <span>{auto.analytics.skipped} skipped</span>
+                    <span>·</span>
+                    <span>{auto.analytics.failed} failed</span>
+                    <span>·</span>
+                    <span>{auto.analytics.clicks} clicks</span>
+                  </div>
+                )}
+                {auto.lastReplyError && (
+                  <p className="mt-2 truncate text-xs text-error">
+                    Last failed reply: {auto.lastReplyError}
+                  </p>
+                )}
 
                 {auto.analytics.topKeywords.length > 0 && (
                   <div className="mt-3 flex flex-wrap gap-2">
@@ -566,12 +613,15 @@ export default function CampaignsPage() {
                         onClick={() => setMenuOpenId(null)}
                       />
                       <div className="absolute right-0 z-20 mt-1 w-36 overflow-hidden rounded-lg border border-border bg-surface shadow-lg">
-                        <button
-                          onClick={() => void duplicateAutomation(auto)}
-                          className="block w-full px-3 py-2 text-left text-sm text-foreground hover:bg-surface-hover"
-                        >
-                          Duplicate
-                        </button>
+                        {/* YouTube campaigns are created by the publisher only. */}
+                        {!isYouTube && (
+                          <button
+                            onClick={() => void duplicateAutomation(auto)}
+                            className="block w-full px-3 py-2 text-left text-sm text-foreground hover:bg-surface-hover"
+                          >
+                            Duplicate
+                          </button>
+                        )}
                         <button
                           onClick={() => {
                             setMenuOpenId(null);

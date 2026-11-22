@@ -1,0 +1,519 @@
+/**
+ * Internal API for the reel publisher: GET /api/v1/accounts and
+ * POST /api/v1/campaigns.
+ */
+
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { NextRequest } from "next/server";
+
+const { mockPrisma, mockTx, store } = vi.hoisted(() => {
+  // The campaigns that exist, so a second request sees the first one's row.
+  const store: { automations: Record<string, unknown>[] } = { automations: [] };
+  const mockTx = {
+    $queryRaw: vi.fn(async () => [{ "?column?": 1 }]),
+    automation: {
+      findFirst: vi.fn(),
+      findMany: vi.fn(),
+      create: vi.fn(),
+    },
+  };
+  const mockPrisma = {
+    instagramAccount: { findUnique: vi.fn() },
+    youTubeChannel: { findUnique: vi.fn() },
+    $transaction: vi.fn(async (fn: (tx: typeof mockTx) => unknown) => fn(mockTx)),
+  };
+  return { mockPrisma, mockTx, store };
+});
+
+vi.mock("@/lib/db/client", () => ({ prisma: mockPrisma }));
+
+import { GET as getAccount } from "../app/api/v1/accounts/route";
+import { POST as postCampaign } from "../app/api/v1/campaigns/route";
+
+const API_KEY = "k".repeat(40);
+
+const account = {
+  id: "igacc_row_1",
+  workspaceId: "ws_1",
+  instagramId: "17841400000000001",
+  username: "apurv",
+  accessToken: "encrypted",
+  tokenExpiresAt: null as Date | null,
+  webhookSubscribed: true,
+};
+
+const channel = {
+  id: "ytch_row_1",
+  workspaceId: "ws_1",
+  channelId: "UCabcdefghijklmnopqrstuv",
+  title: "Apurv",
+  tokenError: null as string | null,
+};
+
+function validYouTubeBody(overrides: Record<string, unknown> = {}) {
+  return {
+    platform: "youtube",
+    externalAccountId: channel.channelId,
+    postId: "dQw4w9WgXcQ",
+    postUrl: "https://www.youtube.com/shorts/dQw4w9WgXcQ",
+    name: "2026-11-nvidia-streak",
+    keywords: [],
+    matchAnyWord: true,
+    publicReplies: ["Thanks for watching.", "The sources are in the description."],
+    ...overrides,
+  };
+}
+
+function validInstagramBody(overrides: Record<string, unknown> = {}) {
+  return {
+    platform: "instagram",
+    externalAccountId: account.instagramId,
+    postId: "18000000000000001",
+    postUrl: "https://www.instagram.com/reel/abc/",
+    name: "2026-11-nvidia-streak",
+    keywords: ["SOURCES", "SOURCE"],
+    matchAnyWord: false,
+    publicReplies: ["Sent you the links in your DMs.", "Check your DMs."],
+    dmMessage: "Here are the sources. CNBC: {link}",
+    linkUrl: "https://www.cnbc.com/article",
+    linkLabel: "CNBC article",
+    ...overrides,
+  };
+}
+
+function campaignRequest(
+  body: unknown,
+  headers: Record<string, string> = { authorization: `Bearer ${API_KEY}` }
+): NextRequest {
+  return new NextRequest("http://openreply-web:3000/api/v1/campaigns", {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: typeof body === "string" ? body : JSON.stringify(body),
+  });
+}
+
+function accountRequest(
+  query: string,
+  headers: Record<string, string> = { authorization: `Bearer ${API_KEY}` }
+): NextRequest {
+  return new NextRequest(
+    `http://openreply-web:3000/api/v1/accounts?${query}`,
+    { headers }
+  );
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  vi.stubEnv("OPENREPLY_API_KEY", API_KEY);
+  store.automations = [];
+
+  mockPrisma.instagramAccount.findUnique.mockImplementation(
+    async ({ where }: { where: { instagramId: string } }) =>
+      where.instagramId === account.instagramId ? { ...account } : null
+  );
+  mockPrisma.youTubeChannel.findUnique.mockImplementation(
+    async ({ where }: { where: { channelId: string } }) =>
+      where.channelId === channel.channelId ? { ...channel } : null
+  );
+  mockTx.automation.findFirst.mockImplementation(
+    async ({
+      where,
+    }: {
+      where: { instagramAccountId?: string; youtubeChannelId?: string; postId: string };
+    }) =>
+      store.automations.find(
+        (a) =>
+          (where.instagramAccountId === undefined ||
+            a.instagramAccountId === where.instagramAccountId) &&
+          (where.youtubeChannelId === undefined ||
+            a.youtubeChannelId === where.youtubeChannelId) &&
+          a.postId === where.postId
+      ) ?? null
+  );
+  mockTx.automation.create.mockImplementation(
+    async ({ data }: { data: Record<string, unknown> }) => {
+      const row = { id: `auto_${store.automations.length + 1}`, ...data, trackedLinks: [] };
+      store.automations.push(row);
+      return row;
+    }
+  );
+  mockTx.automation.findMany.mockResolvedValue([]);
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
+
+describe("auth", () => {
+  it("refuses a missing or wrong bearer with 401", async () => {
+    expect((await postCampaign(campaignRequest(validInstagramBody(), {}))).status).toBe(401);
+    expect(
+      (
+        await postCampaign(
+          campaignRequest(validInstagramBody(), { authorization: "Bearer nope" })
+        )
+      ).status
+    ).toBe(401);
+    expect((await getAccount(accountRequest("platform=instagram&externalId=1", {}))).status).toBe(401);
+  });
+
+  it("refuses tunnel traffic with 404 even with the right bearer", async () => {
+    const headers = { authorization: `Bearer ${API_KEY}`, "cf-ray": "abc" };
+    expect((await postCampaign(campaignRequest(validInstagramBody(), headers))).status).toBe(404);
+    expect(
+      (
+        await getAccount(
+          accountRequest("platform=instagram&externalId=1", {
+            authorization: `Bearer ${API_KEY}`,
+            "cf-connecting-ip": "203.0.113.1",
+          })
+        )
+      ).status
+    ).toBe(404);
+    expect(mockTx.automation.create).not.toHaveBeenCalled();
+  });
+
+  it("refuses every request with 503 when the key is unset or short", async () => {
+    vi.stubEnv("OPENREPLY_API_KEY", "short");
+    expect((await postCampaign(campaignRequest(validInstagramBody()))).status).toBe(503);
+    vi.stubEnv("OPENREPLY_API_KEY", "");
+    expect((await getAccount(accountRequest("platform=instagram&externalId=1"))).status).toBe(503);
+  });
+});
+
+describe("GET /api/v1/accounts", () => {
+  it("reports a connected Instagram account", async () => {
+    const res = await getAccount(
+      accountRequest(`platform=instagram&externalId=${account.instagramId}`)
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      connected: true,
+      name: "apurv",
+      tokenExpiresAt: null,
+      webhookSubscribed: true,
+    });
+  });
+
+  it("reports an expired token as not connected", async () => {
+    mockPrisma.instagramAccount.findUnique.mockResolvedValue({
+      ...account,
+      tokenExpiresAt: new Date("2020-01-01T00:00:00Z"),
+    });
+    const res = await getAccount(
+      accountRequest(`platform=instagram&externalId=${account.instagramId}`)
+    );
+    expect(res.status).toBe(200);
+    expect((await res.json()).connected).toBe(false);
+  });
+
+  it("returns 404 {connected:false} for an unknown account", async () => {
+    const res = await getAccount(accountRequest("platform=instagram&externalId=999"));
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ connected: false });
+  });
+
+  it("returns 400 for a bad platform or id", async () => {
+    expect((await getAccount(accountRequest("platform=tiktok&externalId=1"))).status).toBe(400);
+    expect((await getAccount(accountRequest("platform=instagram&externalId=a/b"))).status).toBe(400);
+    expect((await getAccount(accountRequest("platform=instagram"))).status).toBe(400);
+  });
+
+  it("reports a YouTube channel, and a token error as not connected", async () => {
+    let res = await getAccount(
+      accountRequest(`platform=youtube&externalId=${channel.channelId}`)
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ connected: true, name: "Apurv" });
+
+    mockPrisma.youTubeChannel.findUnique.mockResolvedValue({
+      ...channel,
+      tokenError: "invalid_grant",
+    });
+    res = await getAccount(
+      accountRequest(`platform=youtube&externalId=${channel.channelId}`)
+    );
+    expect(await res.json()).toEqual({ connected: false, name: "Apurv" });
+  });
+
+  it("returns 404 {connected:false} for an unknown YouTube channel", async () => {
+    const res = await getAccount(accountRequest("platform=youtube&externalId=UCnone"));
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ connected: false });
+  });
+});
+
+describe("POST /api/v1/campaigns validation", () => {
+  async function issuesFor(body: unknown) {
+    const res = await postCampaign(campaignRequest(body));
+    expect(res.status).toBe(400);
+    const json = await res.json();
+    expect(json.error).toBe("Invalid input");
+    return json.issues as { path: string; message: string }[];
+  }
+
+  it("returns 400 for a body that is not JSON", async () => {
+    const res = await postCampaign(campaignRequest("{not json"));
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: "Invalid JSON" });
+  });
+
+  it("requires {link} in the DM when linkUrl is set, and only then", async () => {
+    expect(
+      await issuesFor(validInstagramBody({ dmMessage: "No placeholder here" }))
+    ).toContainEqual(expect.objectContaining({ path: "dmMessage" }));
+    expect(
+      await issuesFor(
+        validInstagramBody({ linkUrl: undefined, linkLabel: undefined })
+      )
+    ).toContainEqual(expect.objectContaining({ path: "dmMessage" }));
+  });
+
+  it("requires linkLabel with linkUrl", async () => {
+    expect(
+      await issuesFor(validInstagramBody({ linkLabel: undefined }))
+    ).toContainEqual(expect.objectContaining({ path: "linkLabel" }));
+  });
+
+  it("refuses a linkLabel over 20 characters and a non-https link", async () => {
+    expect(
+      await issuesFor(validInstagramBody({ linkLabel: "x".repeat(21) }))
+    ).toContainEqual(expect.objectContaining({ path: "linkLabel" }));
+    expect(
+      await issuesFor(validInstagramBody({ linkUrl: "http://example.com" }))
+    ).toContainEqual(expect.objectContaining({ path: "linkUrl" }));
+  });
+
+  it("refuses a postUrl that is not https, since the dashboard renders it as a link", async () => {
+    for (const postUrl of ["javascript:alert(1)", "http://www.youtube.com/shorts/x"]) {
+      expect(await issuesFor(validYouTubeBody({ postUrl }))).toContainEqual(
+        expect.objectContaining({ path: "postUrl" })
+      );
+    }
+  });
+
+  it("caps replies at 100, each at 300 characters", async () => {
+    const many = Array.from({ length: 101 }, (_, i) => `Reply number ${i}.`);
+    expect(
+      await issuesFor(validInstagramBody({ publicReplies: many }))
+    ).toContainEqual(expect.objectContaining({ path: "publicReplies" }));
+    expect(
+      await issuesFor(validInstagramBody({ publicReplies: ["x".repeat(301)] }))
+    ).toContainEqual(expect.objectContaining({ path: "publicReplies.0" }));
+    expect(
+      await issuesFor(validInstagramBody({ publicReplies: [] }))
+    ).toContainEqual(expect.objectContaining({ path: "publicReplies" }));
+  });
+
+  it("refuses Instagram-only fields on a YouTube body", async () => {
+    const issues = await issuesFor({
+      platform: "youtube",
+      externalAccountId: "UCabc",
+      postId: "dQw4w9WgXcQ",
+      name: "reel",
+      keywords: [],
+      matchAnyWord: true,
+      publicReplies: ["Thanks for watching."],
+      dmMessage: "hi",
+    });
+    expect(issues.length).toBeGreaterThan(0);
+  });
+
+  it("requires keywords unless matchAnyWord is set", async () => {
+    expect(
+      await issuesFor(validInstagramBody({ keywords: [], matchAnyWord: false }))
+    ).toContainEqual(expect.objectContaining({ path: "keywords" }));
+  });
+
+  it("refuses unknown fields and ids with slashes", async () => {
+    expect((await issuesFor(validInstagramBody({ extra: 1 }))).length).toBeGreaterThan(0);
+    expect(
+      await issuesFor(validInstagramBody({ postId: "../x" }))
+    ).toContainEqual(expect.objectContaining({ path: "postId" }));
+  });
+});
+
+describe("POST /api/v1/campaigns", () => {
+  it("returns 404 for an unknown or disconnected account", async () => {
+    let res = await postCampaign(
+      campaignRequest(validInstagramBody({ externalAccountId: "999" }))
+    );
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: "Account not connected" });
+
+    mockPrisma.instagramAccount.findUnique.mockResolvedValue({
+      ...account,
+      accessToken: "",
+    });
+    res = await postCampaign(campaignRequest(validInstagramBody()));
+    expect(res.status).toBe(404);
+    expect(mockTx.automation.create).not.toHaveBeenCalled();
+  });
+
+  it("creates once, then returns the same campaign with 200", async () => {
+    const first = await postCampaign(campaignRequest(validInstagramBody()));
+    expect(first.status).toBe(201);
+    expect(await first.json()).toEqual({ id: "auto_1", created: true, warnings: [] });
+
+    const second = await postCampaign(
+      campaignRequest(validInstagramBody({ name: "a different name" }))
+    );
+    expect(second.status).toBe(200);
+    expect(await second.json()).toEqual({ id: "auto_1", created: false, warnings: [] });
+
+    expect(mockTx.automation.create).toHaveBeenCalledTimes(1);
+    // Each request took the per-post lock before looking.
+    expect(mockTx.$queryRaw).toHaveBeenCalledTimes(2);
+    const lockCall = mockTx.$queryRaw.mock.calls[0] as unknown as [
+      TemplateStringsArray,
+      string,
+    ];
+    expect(lockCall[1]).toBe(`campaign:instagram:${account.id}:18000000000000001`);
+  });
+
+  it("stores the campaign the way the dashboard does", async () => {
+    await postCampaign(
+      campaignRequest(
+        validInstagramBody({
+          publicReplies: ["  Sent.  ", "Sent.", "Check your DMs."],
+          openingDm: { message: "Tap below for the links.", button: "Send links" },
+        })
+      )
+    );
+
+    const { data } = mockTx.automation.create.mock.calls[0][0] as {
+      data: Record<string, unknown>;
+    };
+    expect(data).toMatchObject({
+      workspaceId: "ws_1",
+      instagramAccountId: account.id,
+      name: "2026-11-nvidia-streak",
+      postId: "18000000000000001",
+      postUrl: "https://www.instagram.com/reel/abc/",
+      pendingNextReel: false,
+      matchAnyPost: false,
+      keywords: ["SOURCES", "SOURCE"],
+      matchAnyWord: false,
+      dmMessage: "Here are the sources. CNBC: {link}",
+      linkButtonLabel: "CNBC article",
+      openingDmEnabled: true,
+      openingDmMessage: "Tap below for the links.",
+      openingDmButtonLabel: "Send links",
+      requireFollow: false,
+      publicReplyEnabled: true,
+      // Trimmed and de-duplicated, first occurrence first.
+      publicReplyMessages: ["Sent.", "Check your DMs."],
+      publicReplyMessage: "Sent.",
+      isActive: true,
+      wholeWordMatch: true,
+      trackedLinks: {
+        create: [
+          expect.objectContaining({
+            label: "Primary campaign link",
+            destinationUrl: "https://www.cnbc.com/article",
+          }),
+        ],
+      },
+    });
+  });
+
+  it("creates no tracked link when there is no linkUrl", async () => {
+    await postCampaign(
+      campaignRequest(
+        validInstagramBody({
+          dmMessage: "Here are the sources.",
+          linkUrl: undefined,
+          linkLabel: undefined,
+          keywords: ["x"],
+          matchAnyWord: true,
+        })
+      )
+    );
+    const { data } = mockTx.automation.create.mock.calls[0][0] as {
+      data: Record<string, unknown>;
+    };
+    expect(data.trackedLinks).toBeUndefined();
+    // Any-word campaigns store no keywords, as in the dashboard.
+    expect(data.keywords).toEqual([]);
+  });
+
+  it("warns about any-post and next-reel campaigns on the same account", async () => {
+    mockTx.automation.findMany.mockResolvedValue([
+      { name: "Evergreen", matchAnyPost: true, pendingNextReel: false },
+      { name: "Next one", matchAnyPost: false, pendingNextReel: true },
+    ]);
+
+    const res = await postCampaign(campaignRequest(validInstagramBody()));
+    expect(res.status).toBe(201);
+    const { warnings } = await res.json();
+    expect(warnings).toEqual([
+      'Active campaign "Evergreen" matches comments on any post, so a matching comment on this reel can get two replies and two DMs.',
+      'Campaign "Next one" is waiting for the next reel, so attach-next-reel may bind it to this reel as well.',
+    ]);
+    expect(mockTx.automation.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          instagramAccountId: account.id,
+          isActive: true,
+          id: { not: "auto_1" },
+        }),
+      })
+    );
+  });
+
+  it("creates a YouTube campaign once, then returns it with 200", async () => {
+    const first = await postCampaign(campaignRequest(validYouTubeBody()));
+    expect(first.status).toBe(201);
+    expect(await first.json()).toEqual({ id: "auto_1", created: true, warnings: [] });
+
+    const { data } = mockTx.automation.create.mock.calls[0][0] as {
+      data: Record<string, unknown>;
+    };
+    expect(data).toMatchObject({
+      platform: "YOUTUBE",
+      workspaceId: "ws_1",
+      youtubeChannelId: channel.id,
+      postId: "dQw4w9WgXcQ",
+      postUrl: "https://www.youtube.com/shorts/dQw4w9WgXcQ",
+      dmMessage: null,
+      matchAnyWord: true,
+      keywords: [],
+      publicReplyEnabled: true,
+      publicReplyMessages: ["Thanks for watching.", "The sources are in the description."],
+      publicReplyMessage: "Thanks for watching.",
+      pendingNextReel: false,
+      matchAnyPost: false,
+      reportShareEnabled: false,
+      isActive: true,
+    });
+    expect(data.instagramAccountId).toBeUndefined();
+
+    const second = await postCampaign(campaignRequest(validYouTubeBody()));
+    expect(second.status).toBe(200);
+    expect(await second.json()).toEqual({ id: "auto_1", created: false, warnings: [] });
+    expect(mockTx.automation.create).toHaveBeenCalledTimes(1);
+
+    const lockCall = mockTx.$queryRaw.mock.calls[0] as unknown as [
+      TemplateStringsArray,
+      string,
+    ];
+    expect(lockCall[1]).toBe(`campaign:youtube:${channel.id}:dQw4w9WgXcQ`);
+    // YouTube has no any-post campaigns, so no overlap query runs.
+    expect(mockTx.automation.findMany).not.toHaveBeenCalled();
+  });
+
+  it("returns 404 for an unknown or disconnected YouTube channel", async () => {
+    let res = await postCampaign(
+      campaignRequest(validYouTubeBody({ externalAccountId: "UCnone" }))
+    );
+    expect(res.status).toBe(404);
+
+    mockPrisma.youTubeChannel.findUnique.mockResolvedValue({
+      ...channel,
+      tokenError: "invalid_grant",
+    });
+    res = await postCampaign(campaignRequest(validYouTubeBody()));
+    expect(res.status).toBe(404);
+    expect(mockTx.automation.create).not.toHaveBeenCalled();
+  });
+});

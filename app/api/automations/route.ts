@@ -1,11 +1,17 @@
 import { NextRequest, NextResponse } from "next/server";
-import { z } from "zod";
+import type { z } from "zod";
+import type { Automation, Prisma } from "@/app/generated/prisma/client";
 import { getCurrentWorkspaceId } from "@/lib/auth";
 import { prisma } from "@/lib/db/client";
 import { calculateCtr, normalizeTopKeywords } from "@/lib/tracking/analytics";
 import { buildTrackedUrl } from "@/lib/tracking/message";
 import { generateTrackedLinkSlug } from "@/lib/tracking/server";
 import { buildReportUrl, generateReportShareSlug } from "@/lib/reports/share";
+import { createInstagramCampaign } from "@/lib/campaigns/create";
+import {
+  createAutomationSchema,
+  updateAutomationSchema,
+} from "@/lib/campaigns/schema";
 import {
   canManageWorkspace,
   getCurrentWorkspaceContext,
@@ -14,106 +20,6 @@ import {
 // This list is read-your-writes (created/imported campaigns must show up
 // immediately), so never cache it at the route or CDN layer.
 export const dynamic = "force-dynamic";
-
-const createAutomationSchema = z
-  .object({
-    name: z.string().min(1).max(100),
-    goal: z.string().min(1).max(120).optional().nullable(),
-    instagramAccountId: z.string().min(1).optional().nullable(),
-    postId: z.string().min(1).optional().nullable(),
-    postUrl: z.string().url().optional().nullable(),
-    pendingNextReel: z.boolean().optional().default(false),
-    matchAnyPost: z.boolean().optional().default(false),
-    keywords: z.array(z.string().min(1).max(50)).max(10).optional().default([]),
-    matchAnyWord: z.boolean().optional().default(false),
-    dmMessage: z.string().min(1).max(1000),
-    openingDmEnabled: z.boolean().optional().default(false),
-    openingDmMessage: z.string().max(1000).optional().nullable(),
-    openingDmButtonLabel: z.string().max(64).optional().nullable(),
-    linkButtonLabel: z.string().max(20).optional().nullable(),
-    requireFollow: z.boolean().optional().default(false),
-    followPromptMessage: z.string().max(1000).optional().nullable(),
-    followPromptButtonLabel: z.string().max(20).optional().nullable(),
-    followUpEnabled: z.boolean().optional().default(false),
-    followUpMessage: z.string().max(1000).optional().nullable(),
-    publicReplyEnabled: z.boolean().optional().default(false),
-    publicReplyMessage: z.string().max(1000).optional().nullable(),
-    publicReplyMessages: z
-      .array(z.string().max(1000))
-      .max(10)
-      .optional()
-      .default([]),
-    // Empty string means "no tracked link"; a URL sets one.
-    trackedDestinationUrl: z
-      .union([z.string().url(), z.literal("")])
-      .optional()
-      .nullable(),
-    // Optional second tracked link, rendered as a second DM button.
-    secondaryDestinationUrl: z
-      .union([z.string().url(), z.literal("")])
-      .optional()
-      .nullable(),
-    secondaryButtonLabel: z.string().max(20).optional().nullable(),
-    isActive: z.boolean().optional().default(true),
-    wholeWordMatch: z.boolean().optional().default(true),
-  })
-  // A campaign must target a specific post, any post, or the next reel.
-  .refine(
-    (d) => d.matchAnyPost || d.pendingNextReel || Boolean(d.postId),
-    { message: "Choose which post(s) trigger the campaign", path: ["postId"] }
-  )
-  // And it must match either specific words or any word.
-  .refine((d) => d.matchAnyWord || d.keywords.length >= 1, {
-    message: "Add at least one keyword, or match any word",
-    path: ["keywords"],
-  })
-  // An opening DM needs both a message and a button label.
-  .refine(
-    (d) =>
-      !d.openingDmEnabled ||
-      (Boolean(d.openingDmMessage?.trim()) &&
-        Boolean(d.openingDmButtonLabel?.trim())),
-    { message: "Opening DM needs a message and a button label", path: ["openingDmMessage"] }
-  );
-
-const updateAutomationSchema = z.object({
-  name: z.string().min(1).max(100).optional(),
-  goal: z.string().min(1).max(120).optional().nullable(),
-  postId: z.string().min(1).optional().nullable(),
-  postUrl: z.string().url().optional().nullable(),
-  pendingNextReel: z.boolean().optional(),
-  matchAnyPost: z.boolean().optional(),
-  keywords: z.array(z.string().min(1).max(50)).max(10).optional(),
-  matchAnyWord: z.boolean().optional(),
-  dmMessage: z.string().min(1).max(1000).optional(),
-  openingDmEnabled: z.boolean().optional(),
-  openingDmMessage: z.string().max(1000).optional().nullable(),
-  openingDmButtonLabel: z.string().max(64).optional().nullable(),
-  linkButtonLabel: z.string().max(20).optional().nullable(),
-  requireFollow: z.boolean().optional(),
-  followPromptMessage: z.string().max(1000).optional().nullable(),
-  followPromptButtonLabel: z.string().max(20).optional().nullable(),
-  followUpEnabled: z.boolean().optional(),
-  followUpMessage: z.string().max(1000).optional().nullable(),
-  publicReplyEnabled: z.boolean().optional(),
-  publicReplyMessage: z.string().max(1000).optional().nullable(),
-  publicReplyMessages: z.array(z.string().max(1000)).max(10).optional(),
-  isActive: z.boolean().optional(),
-  wholeWordMatch: z.boolean().optional(),
-  reportShareEnabled: z.boolean().optional(),
-  // Empty string clears the tracked link; a URL updates/creates it; undefined
-  // leaves it unchanged.
-  trackedDestinationUrl: z
-    .union([z.string().url(), z.literal("")])
-    .optional()
-    .nullable(),
-  // Same semantics for the optional second tracked link / DM button.
-  secondaryDestinationUrl: z
-    .union([z.string().url(), z.literal("")])
-    .optional()
-    .nullable(),
-  secondaryButtonLabel: z.string().max(20).optional().nullable(),
-});
 
 export async function GET(request: NextRequest) {
   const workspaceId = await getCurrentWorkspaceId();
@@ -136,8 +42,11 @@ export async function GET(request: NextRequest) {
       instagramAccount: {
         select: { username: true, instagramId: true },
       },
+      youtubeChannel: {
+        select: { title: true, channelId: true },
+      },
       _count: {
-        select: { dmLogs: true },
+        select: { dmLogs: true, youtubeReplyLogs: true },
       },
       trackedLinks: {
         select: {
@@ -170,7 +79,13 @@ export async function GET(request: NextRequest) {
     })
   );
 
-  const [statusCounts, clickCounts, keywordCounts] = await Promise.all([
+  const [
+    statusCounts,
+    clickCounts,
+    keywordCounts,
+    youtubeReplyCounts,
+    youtubeFailures,
+  ] = await Promise.all([
     prisma.dmLog.groupBy({
       by: ["automationId", "status"],
       where: { workspaceId },
@@ -185,6 +100,19 @@ export async function GET(request: NextRequest) {
       by: ["automationId", "matchedKeyword"],
       where: { workspaceId, matchedKeyword: { not: null } },
       _count: { _all: true },
+    }),
+    prisma.youTubeReplyLog.groupBy({
+      by: ["automationId", "status"],
+      where: { automation: { workspaceId } },
+      _count: { _all: true },
+    }),
+    // The newest failure per YouTube campaign, so the list can show why
+    // replies are not going out (a spam hold, a lost token).
+    prisma.youTubeReplyLog.findMany({
+      where: { automation: { workspaceId }, status: "FAILED" },
+      distinct: ["automationId"],
+      orderBy: [{ automationId: "asc" }, { updatedAt: "desc" }],
+      select: { automationId: true, error: true },
     }),
   ]);
 
@@ -218,6 +146,18 @@ export async function GET(request: NextRequest) {
     if (row.status.startsWith("SKIPPED_")) item.skipped += count;
   }
 
+  // YouTube campaigns send no DMs. Their "sent" and "failed" are public replies.
+  for (const row of youtubeReplyCounts) {
+    const item = analytics.get(row.automationId);
+    if (!item) continue;
+    const count = row._count._all;
+    if (row.status === "SENT") item.sent += count;
+    if (row.status === "FAILED") item.failed += count;
+  }
+  const lastReplyErrors = new Map(
+    youtubeFailures.map((row) => [row.automationId, row.error])
+  );
+
   for (const row of clickCounts) {
     const item = analytics.get(row.automationId);
     if (item) item.clicks = row._count._all;
@@ -249,15 +189,25 @@ export async function GET(request: NextRequest) {
         topKeywords: [],
       };
 
+      const isYouTube = automation.platform === "YOUTUBE";
       return {
         ...automation,
+        // Comments handled: DM log rows on Instagram, reply log rows on YouTube.
+        runs: isYouTube
+          ? automation._count.youtubeReplyLogs
+          : automation._count.dmLogs,
+        lastReplyError: isYouTube
+          ? lastReplyErrors.get(automation.id) ?? null
+          : null,
         trackedLinks: automation.trackedLinks.map((link) => ({
           ...link,
           trackedUrl: buildTrackedUrl(link.slug),
         })),
-        reportUrl: automation.reportShareSlug
-          ? buildReportUrl(automation.reportShareSlug)
-          : null,
+        // Reports show DM metrics, which YouTube campaigns do not have.
+        reportUrl:
+          automation.reportShareSlug && !isYouTube
+            ? buildReportUrl(automation.reportShareSlug)
+            : null,
         analytics: {
           ...item,
           ctr: calculateCtr(item.clicks, item.sent),
@@ -335,98 +285,10 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const { trackedDestinationUrl, secondaryDestinationUrl, secondaryButtonLabel } =
-    parsed.data;
-
-  // The primary link's button title comes from `linkButtonLabel`; the second
-  // link stores its own button title in the tracked link's `label` field.
-  const linkCreates: {
-    workspaceId: string;
-    slug: string;
-    label: string;
-    destinationUrl: string;
-  }[] = [];
-  if (trackedDestinationUrl) {
-    linkCreates.push({
-      workspaceId,
-      slug: generateTrackedLinkSlug(),
-      label: "Primary campaign link",
-      destinationUrl: trackedDestinationUrl,
-    });
-  }
-  if (secondaryDestinationUrl) {
-    linkCreates.push({
-      workspaceId,
-      slug: generateTrackedLinkSlug(),
-      label: secondaryButtonLabel?.trim() || "Open link",
-      destinationUrl: secondaryDestinationUrl,
-    });
-  }
-
-  const { pendingNextReel, matchAnyPost, matchAnyWord, openingDmEnabled } =
-    parsed.data;
-  // A post is only stored for the "specific post" trigger.
-  const isSpecificPost = !pendingNextReel && !matchAnyPost;
-  const publicReplyList = (
-    parsed.data.publicReplyMessages.length > 0
-      ? parsed.data.publicReplyMessages
-      : parsed.data.publicReplyMessage
-        ? [parsed.data.publicReplyMessage]
-        : []
-  )
-    .map((m) => m.trim())
-    .filter(Boolean);
-
-  const automation = await prisma.automation.create({
-    data: {
-      name: parsed.data.name,
-      goal: parsed.data.goal,
-      // A next-reel campaign has no post yet; the cron binds it once a reel is posted.
-      postId: isSpecificPost ? parsed.data.postId : null,
-      postUrl: isSpecificPost ? parsed.data.postUrl : null,
-      pendingNextReel,
-      matchAnyPost,
-      keywords: matchAnyWord ? [] : parsed.data.keywords,
-      matchAnyWord,
-      dmMessage: parsed.data.dmMessage,
-      openingDmEnabled,
-      openingDmMessage: openingDmEnabled
-        ? parsed.data.openingDmMessage || null
-        : null,
-      openingDmButtonLabel: openingDmEnabled
-        ? parsed.data.openingDmButtonLabel || null
-        : null,
-      linkButtonLabel: parsed.data.linkButtonLabel || null,
-      requireFollow: parsed.data.requireFollow,
-      followPromptMessage: parsed.data.requireFollow
-        ? parsed.data.followPromptMessage || null
-        : null,
-      followPromptButtonLabel: parsed.data.requireFollow
-        ? parsed.data.followPromptButtonLabel || null
-        : null,
-      followUpEnabled: parsed.data.followUpEnabled,
-      followUpMessage: parsed.data.followUpEnabled
-        ? parsed.data.followUpMessage || null
-        : null,
-      publicReplyEnabled: parsed.data.publicReplyEnabled,
-      publicReplyMessages: parsed.data.publicReplyEnabled
-        ? publicReplyList
-        : [],
-      publicReplyMessage: parsed.data.publicReplyEnabled
-        ? publicReplyList[0] ?? parsed.data.publicReplyMessage ?? null
-        : null,
-      isActive: parsed.data.isActive,
-      wholeWordMatch: parsed.data.wholeWordMatch,
-      workspaceId,
-      instagramAccountId: instagramAccount.id,
-      reportShareSlug: generateReportShareSlug(),
-      ...(linkCreates.length > 0
-        ? { trackedLinks: { create: linkCreates } }
-        : {}),
-    },
-    include: {
-      trackedLinks: true,
-    },
+  const automation = await createInstagramCampaign(prisma, {
+    workspaceId,
+    instagramAccountId: instagramAccount.id,
+    input: parsed.data,
   });
 
   return NextResponse.json(
@@ -484,6 +346,10 @@ export async function PATCH(request: NextRequest) {
       { success: false, error: "Campaign not found" },
       { status: 404 }
     );
+  }
+
+  if (existing.platform === "YOUTUBE") {
+    return updateYouTubeCampaign(existing, parsed.data);
   }
 
   const {
@@ -593,6 +459,74 @@ export async function PATCH(request: NextRequest) {
     }
   }
 
+  return NextResponse.json({ success: true, data: updated });
+}
+
+// A YouTube campaign only replies publicly, so only these fields apply to it.
+const YOUTUBE_EDITABLE_FIELDS = new Set([
+  "isActive",
+  "name",
+  "keywords",
+  "matchAnyWord",
+  "wholeWordMatch",
+  "publicReplyMessages",
+]);
+
+async function updateYouTubeCampaign(
+  existing: Automation,
+  input: z.output<typeof updateAutomationSchema>
+) {
+  const rejected = Object.entries(input)
+    .filter(([key, value]) => value !== undefined && !YOUTUBE_EDITABLE_FIELDS.has(key))
+    .map(([key]) => key);
+  if (rejected.length > 0) {
+    return NextResponse.json(
+      {
+        success: false,
+        error: `YouTube campaigns cannot change: ${rejected.join(", ")}`,
+      },
+      { status: 400 }
+    );
+  }
+
+  const data: Prisma.AutomationUpdateInput = {
+    isActive: input.isActive,
+    name: input.name,
+    keywords: input.keywords,
+    matchAnyWord: input.matchAnyWord,
+    wholeWordMatch: input.wholeWordMatch,
+  };
+  if (input.matchAnyWord === true) data.keywords = [];
+
+  const matchAnyWord = input.matchAnyWord ?? existing.matchAnyWord;
+  const keywords =
+    input.matchAnyWord === true ? [] : input.keywords ?? existing.keywords;
+  if (!matchAnyWord && keywords.length === 0) {
+    return NextResponse.json(
+      { success: false, error: "Add at least one keyword, or match any word" },
+      { status: 400 }
+    );
+  }
+
+  if (input.publicReplyMessages !== undefined) {
+    // Same de-duplication as the v1 API: rotation counts usage by text.
+    const list = [
+      ...new Set(input.publicReplyMessages.map((m) => m.trim()).filter(Boolean)),
+    ];
+    if (list.length === 0) {
+      return NextResponse.json(
+        { success: false, error: "A YouTube campaign needs at least one reply" },
+        { status: 400 }
+      );
+    }
+    data.publicReplyMessages = list;
+    data.publicReplyMessage = list[0];
+  }
+
+  const updated = await prisma.automation.update({
+    where: { id: existing.id },
+    data,
+  });
   return NextResponse.json({ success: true, data: updated });
 }
 

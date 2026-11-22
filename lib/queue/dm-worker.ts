@@ -27,6 +27,8 @@ import {
   reserveWorkspaceDMSend,
 } from "@/lib/billing/usage";
 import { recordWorkerAlert } from "@/lib/ops/worker-health";
+import { reserveInstagramPublicReply } from "@/lib/campaigns/reply-rotation";
+import { asInstagramCampaign } from "@/lib/campaigns/platform";
 import {
   buildTrackedUrl,
   renderMessageWithTracking,
@@ -99,6 +101,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     where: {
       // Match campaigns bound to this specific post, plus any-post campaigns.
       OR: [{ postId: mediaId }, { matchAnyPost: true }],
+      platform: "INSTAGRAM",
       isActive: true,
       instagramAccount: {
         instagramId: instagramAccountId,
@@ -119,7 +122,10 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     orderBy: { createdAt: "asc" },
   });
 
-  for (const automation of automations) {
+  for (const row of automations) {
+    const automation = asInstagramCampaign(row);
+    if (!automation) continue;
+
     // "Any word" campaigns fire on every comment; otherwise require a keyword hit.
     const matchResult = automation.matchAnyWord
       ? { matched: true, matchedKeyword: null }
@@ -260,7 +266,14 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       !existingLog?.publicReplySentAt
     ) {
       try {
-        const chosen = replyPool[Math.floor(Math.random() * replyPool.length)];
+        // Least-used text first, recorded before sending so a retry reuses it.
+        const chosen =
+          existingLog?.publicReplyText ??
+          (await reserveInstagramPublicReply({
+            automationId: automation.id,
+            commentId,
+            replies: replyPool,
+          }));
         const publicReply = renderMessageWithTracking({
           message: chosen,
           commenterName,
@@ -543,8 +556,8 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
     isFollowCheck ? "followcheck:".length : "reveal:".length
   );
 
-  const automation = await prisma.automation.findFirst({
-    where: { id: automationId, isActive: true },
+  const row = await prisma.automation.findFirst({
+    where: { id: automationId, isActive: true, platform: "INSTAGRAM" },
     include: {
       instagramAccount: true,
       workspace: true,
@@ -555,6 +568,7 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
     },
   });
 
+  const automation = row ? asInstagramCampaign(row) : null;
   if (
     !automation ||
     automation.instagramAccount.instagramId !== instagramAccountId ||

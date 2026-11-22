@@ -3,6 +3,7 @@
 import { Suspense, useEffect, useState } from "react";
 import type { AccountOption } from "@/components/account-select";
 import { InstagramConnectNotice } from "@/components/instagram-connect-notice";
+import { YouTubeConnectNotice } from "@/components/youtube-connect-notice";
 
 interface SettingsData {
   workspace: {
@@ -22,6 +23,15 @@ interface SettingsData {
       webhookSubscribed: boolean;
     }
   >;
+}
+
+interface YouTubeChannelRow {
+  id: string;
+  channelId: string;
+  title: string;
+  connectedAt: string;
+  connected: boolean;
+  tokenError: string | null;
 }
 
 interface WorkspaceMembersData {
@@ -47,6 +57,7 @@ interface WorkspaceMembersData {
 
 export default function SettingsPage() {
   const [data, setData] = useState<SettingsData | null>(null);
+  const [channels, setChannels] = useState<YouTubeChannelRow[]>([]);
   const [membersData, setMembersData] = useState<WorkspaceMembersData | null>(
     null
   );
@@ -60,10 +71,12 @@ export default function SettingsPage() {
     Promise.all([
       fetch("/api/dashboard/stats").then((res) => res.json()),
       fetch("/api/workspace/members").then((res) => res.json()),
+      fetch("/api/youtube/channels").then((res) => res.json()),
     ])
-      .then(([statsPayload, membersPayload]) => {
+      .then(([statsPayload, membersPayload, channelsPayload]) => {
         if (statsPayload.success) setData(statsPayload.data);
         if (membersPayload.success) setMembersData(membersPayload.data);
+        if (channelsPayload.success) setChannels(channelsPayload.data);
       })
       .finally(() => setLoading(false));
   }, []);
@@ -84,6 +97,24 @@ export default function SettingsPage() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ instagramAccountId }),
+    });
+    window.location.reload();
+  }
+
+  async function disconnectYouTube(youtubeChannelId: string) {
+    if (
+      !confirm(
+        "Disconnect this YouTube channel? Its reply campaigns will be deleted."
+      )
+    ) {
+      return;
+    }
+
+    setBusy(`youtube:${youtubeChannelId}`);
+    await fetch("/api/youtube/disconnect", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ youtubeChannelId }),
     });
     window.location.reload();
   }
@@ -134,6 +165,7 @@ export default function SettingsPage() {
           page fails the production build without one. */}
       <Suspense fallback={null}>
         <InstagramConnectNotice />
+        <YouTubeConnectNotice />
       </Suspense>
 
       <section className="panel rounded p-6">
@@ -215,6 +247,64 @@ export default function SettingsPage() {
           >
             {accounts.length > 0 ? "Connect another account" : "Connect Instagram"}
           </a>
+        </div>
+      </section>
+
+      <section className="panel rounded p-6">
+        <h2 className="text-base font-semibold mb-6">YouTube</h2>
+
+        <div className="space-y-3">
+          <p className="text-xs text-muted">
+            YouTube has no DMs. Reply campaigns post a public reply to matching
+            comments on a video.
+          </p>
+          {channels.length === 0 && (
+            <p className="text-sm text-muted py-3">No channel connected.</p>
+          )}
+          {channels.map((channel) => (
+            <div
+              key={channel.id}
+              className="flex flex-col gap-3 rounded border border-border bg-surface/70 p-4 sm:flex-row sm:items-center sm:justify-between"
+            >
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-foreground">
+                  {channel.title}
+                </p>
+                <p
+                  className={`mt-1 text-xs break-words ${
+                    channel.connected ? "text-success" : "text-error"
+                  }`}
+                >
+                  {channel.connected
+                    ? "Connected"
+                    : `Connect again: ${channel.tokenError}`}
+                </p>
+              </div>
+              <button
+                onClick={() => disconnectYouTube(channel.id)}
+                disabled={busy === `youtube:${channel.id}`}
+                className="inline-flex items-center justify-center rounded border border-error/20 px-4 py-2 text-sm font-medium text-error transition-all hover:border-error/40 hover:bg-error/10 disabled:opacity-50"
+              >
+                {busy === `youtube:${channel.id}`
+                  ? "Disconnecting..."
+                  : "Disconnect"}
+              </button>
+            </div>
+          ))}
+        </div>
+
+        <div className="mt-6 pt-4 border-t border-border">
+          <a
+            href="/api/youtube/connect"
+            className="inline-block px-4 py-2 rounded text-sm font-medium transition-colors bg-accent text-white hover:bg-accent-hover"
+          >
+            Connect YouTube
+          </a>
+          <p className="mt-3 text-xs text-muted">
+            Use this button from a browser on the machine that runs openreply.
+            Google returns to a local address (127.0.0.1), which other devices
+            cannot reach.
+          </p>
         </div>
       </section>
 

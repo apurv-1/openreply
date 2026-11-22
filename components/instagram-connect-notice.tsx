@@ -2,7 +2,7 @@
 
 import { useSearchParams } from "next/navigation";
 
-type Tone = "error" | "warning" | "success";
+export type Tone = "error" | "warning" | "success";
 
 const TONE_CLASSES: Record<Tone, string> = {
   error: "border-error/20 bg-error/10 text-error",
@@ -105,7 +105,8 @@ export function InstagramConnectNotice() {
   );
 }
 
-function Notice({
+/** The banner both connect notices use. */
+export function Notice({
   tone,
   title,
   children,

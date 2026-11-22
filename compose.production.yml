@@ -1,0 +1,136 @@
+# Production stack for one always-on Mac. See docs/setup.md, "Run it on a Mac".
+#   docker network inspect reels >/dev/null 2>&1 || docker network create reels
+#   docker compose -f compose.production.yml up -d --build
+# The Cloudflare tunnel joins when COMPOSE_PROFILES=tunnel is set in .env and its token is in .env.tunnel.
+# Run it only from the permanent checkout: the build context, .env and the cron bind mount
+# all resolve against this directory, and a reboot restarts the containers from it.
+#
+# The project name differs from "openreply", the default name of a checkout's docker-compose.yml
+# before it gained `name: openreply-dev`. So `docker compose up` in an older checkout can never
+# recreate these containers or reuse these volumes.
+name: openreply-prod
+
+# The binaries run directly rather than through npx, so the process gets SIGTERM on `down`
+# instead of npm, which exits with an error. init reaps child processes and forwards signals.
+x-app: &app
+  build: .
+  image: openreply-app:local
+  init: true
+  env_file: .env
+  environment:
+    NODE_ENV: production
+    # These override the localhost URLs that .env keeps for `npm run dev`.
+    DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/openreply
+    REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis:6379
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: openreply
+      POSTGRES_USER: postgres
+      # Applies only when the volume is first created; see docs/setup.md to change it on an existing volume.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d openreply"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    # The shell expands the password inside the container, so the stored command
+    # (docker inspect, compose config) shows only the variable name.
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDISCLI_AUTH\" --appendonly yes"]
+    environment:
+      # redis-server above and redis-cli in the health check both read the password from here.
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # Applies migrations once per `up`, before web and worker start.
+  migrate:
+    <<: *app
+    command: ["./node_modules/.bin/prisma", "migrate", "deploy"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  web:
+    <<: *app
+    command: ["./node_modules/.bin/next", "start", "-H", "0.0.0.0", "-p", "3000"]
+    ports:
+      # Loopback only: the YouTube OAuth callback and local checks.
+      - "127.0.0.1:3555:3000"
+    networks:
+      default: {}
+      reels:
+        aliases: [openreply-web]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/login').then(r=>process.exit(r.status<500?0:1),()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    <<: *app
+    command: ["node", "--import", "tsx", "worker/dm-worker.ts"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+  cron:
+    image: alpine:3.24
+    environment:
+      CRON_SECRET: ${CRON_SECRET:?set CRON_SECRET in .env}
+    volumes:
+      - ./docker/cron:/etc/openreply-cron:ro
+    command: ["sh", "/etc/openreply-cron/start.sh"]
+    depends_on:
+      web:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Starts only with the "tunnel" profile, so the stack runs on the Mac before a tunnel exists.
+  # Once .env.tunnel holds TUNNEL_TOKEN, add COMPOSE_PROFILES=tunnel to .env (docs/setup.md).
+  # The token lives in its own file so that only this container receives it; the app
+  # containers get every variable in .env.
+  cloudflared:
+    image: cloudflare/cloudflared:2026.10.7
+    profiles: [tunnel]
+    command: ["tunnel", "--no-autoupdate", "run"]
+    env_file:
+      - path: .env.tunnel
+        required: true
+    depends_on:
+      web:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  redisdata:
+
+networks:
+  reels:
+    external: true

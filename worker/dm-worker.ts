@@ -1,6 +1,7 @@
 import { createDMWorker } from "@/lib/queue/dm-worker";
 import { recordWorkerHeartbeat } from "@/lib/ops/worker-health";
 import { reconcileComments } from "@/lib/polling/comment-reconciler";
+import { pollYouTubeCampaigns } from "@/lib/youtube/poller";
 import os from "node:os";
 
 const worker = createDMWorker();
@@ -43,10 +44,43 @@ async function poll() {
 setTimeout(() => void poll(), 10_000);
 const pollTimer = setInterval(() => void poll(), POLL_INTERVAL_MS);
 
+// YouTube has no comment webhooks, so YouTube reply campaigns are polled. Each
+// campaign has its own cadence inside the sweep (lib/youtube/poller.ts); this
+// interval is only how often the sweep looks.
+const YOUTUBE_POLL_INTERVAL_MS = Number(
+  process.env.YOUTUBE_POLL_INTERVAL_MS ?? 5 * 60_000
+);
+let youtubeSweepRunning = false;
+
+async function pollYouTube() {
+  // A slow sweep must not overlap the next one, or both would reply.
+  if (youtubeSweepRunning) return;
+  youtubeSweepRunning = true;
+  try {
+    const summary = await pollYouTubeCampaigns();
+    if (summary.replied > 0 || summary.failed > 0 || summary.stopped) {
+      console.log("[DM Worker] YouTube sweep:", JSON.stringify(summary));
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unknown error";
+    console.error("[DM Worker] YouTube sweep failed:", message);
+  } finally {
+    youtubeSweepRunning = false;
+  }
+}
+
+const youtubeStartTimer = setTimeout(() => void pollYouTube(), 20_000);
+const youtubePollTimer = setInterval(
+  () => void pollYouTube(),
+  YOUTUBE_POLL_INTERVAL_MS
+);
+
 async function shutdown(signal: string) {
   console.log(`[DM Worker] ${signal} received, closing worker`);
   clearInterval(heartbeatTimer);
   clearInterval(pollTimer);
+  clearTimeout(youtubeStartTimer);
+  clearInterval(youtubePollTimer);
   await worker.close();
   process.exit(0);
 }

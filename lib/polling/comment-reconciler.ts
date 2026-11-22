@@ -63,7 +63,7 @@ function errMessage(error: unknown): string {
 /** One reconciliation pass across every active campaign. */
 export async function reconcileComments(): Promise<void> {
   const automations = await prisma.automation.findMany({
-    where: { isActive: true },
+    where: { isActive: true, platform: "INSTAGRAM" },
     select: {
       id: true,
       name: true,
@@ -88,7 +88,10 @@ export async function reconcileComments(): Promise<void> {
   const sinceMs = Date.now() - LOOKBACK_HOURS * 60 * 60 * 1000;
   const tokenCache = new Map<string, string | null>();
 
-  for (const automation of automations) {
+  for (const row of automations) {
+    const { instagramAccount } = row;
+    if (!instagramAccount) continue;
+    const automation = { ...row, instagramAccount };
     const stat = await sweepCampaign(automation, sinceMs, tokenCache).catch(
       (error): SweepStat => ({
         campaign: automation.name,

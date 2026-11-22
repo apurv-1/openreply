@@ -65,7 +65,7 @@ git clone https://github.com/diwenne/openreply.git
 cd openreply
 npm install
 cp .env.example .env      # then fill in the values, see docs/setup.md
-docker-compose up -d      # starts Postgres and Redis
+docker compose up -d      # starts Postgres and Redis for development
 npm run db:migrate
 npm run dev               # web app on http://localhost:3000
 npm run worker            # in a second terminal, this sends the DMs
@@ -73,7 +73,7 @@ npm run worker            # in a second terminal, this sends the DMs
 
 Two processes, always. `npm run dev` serves the app and receives webhooks. `npm run worker` is what actually sends the messages. If comments come in and no DM ever arrives, the worker is the first thing to check.
 
-Full environment variables and the production layout are in [docs/setup.md](docs/setup.md).
+Full environment variables and the production layout are in [docs/setup.md](docs/setup.md). To run the whole stack on one always-on Mac behind a Cloudflare tunnel, see [Run it on a Mac](docs/setup.md#run-it-on-a-mac).
 
 ## Set it up with your AI assistant
 

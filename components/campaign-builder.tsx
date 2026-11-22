@@ -18,6 +18,7 @@ import AccountSelect, { type AccountOption } from "@/components/account-select";
 import PostPicker from "@/components/post-picker";
 import CampaignPreview, { type PreviewTab } from "@/components/campaign-preview";
 import { readCache, writeCache } from "@/lib/client-cache";
+import { MAX_PUBLIC_REPLIES } from "@/lib/campaigns/limits";
 import {
   IMPORT_QUEUE_KEY,
   IMPORT_ACCOUNT_KEY,
@@ -29,6 +30,7 @@ type MatchMode = "specific" | "any";
 
 interface LoadedCampaign {
   id: string;
+  platform: "INSTAGRAM" | "YOUTUBE";
   name: string;
   postId: string | null;
   postUrl: string | null;
@@ -36,7 +38,7 @@ interface LoadedCampaign {
   matchAnyPost: boolean;
   keywords: string[];
   matchAnyWord: boolean;
-  dmMessage: string;
+  dmMessage: string | null;
   openingDmEnabled: boolean;
   openingDmMessage: string | null;
   openingDmButtonLabel: string | null;
@@ -50,7 +52,7 @@ interface LoadedCampaign {
   publicReplyMessage: string | null;
   publicReplyMessages: string[];
   isActive: boolean;
-  instagramAccountId: string;
+  instagramAccountId: string | null;
   trackedLinks?: { destinationUrl: string; label?: string | null }[];
 }
 
@@ -239,12 +241,20 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
   // Prefill when editing.
   useEffect(() => {
     if (mode !== "edit" || !campaignId) return;
+    let redirecting = false;
     fetch("/api/automations", { cache: "no-store" })
       .then((r) => r.json())
       .then((payload) => {
         if (!payload.success) return setNotFound(true);
         const c = (payload.data as LoadedCampaign[]).find((x) => x.id === campaignId);
         if (!c) return setNotFound(true);
+        // YouTube campaigns are created by the publisher through /api/v1, and
+        // the dashboard only shows, pauses and deletes them.
+        if (c.platform === "YOUTUBE" || c.instagramAccountId === null) {
+          redirecting = true;
+          router.replace(`/campaigns/${c.id}`);
+          return;
+        }
         setName(c.name);
         setSelectedAccountId(c.instagramAccountId);
         setTriggerScope(
@@ -265,7 +275,7 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
         setOpeningDmEnabled(c.openingDmEnabled);
         setOpeningDmMessage(c.openingDmMessage ?? "");
         setOpeningDmButtonLabel(c.openingDmButtonLabel ?? "");
-        setDmMessage(c.dmMessage);
+        setDmMessage(c.dmMessage ?? "");
         setLinkButtonLabel(c.linkButtonLabel ?? "Open link");
         setIsActive(c.isActive);
         const link = c.trackedLinks?.[0]?.destinationUrl ?? "";
@@ -284,8 +294,10 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
         setFollowUpMessage(c.followUpMessage ?? "");
       })
       .catch(() => setNotFound(true))
-      .finally(() => setLoading(false));
-  }, [mode, campaignId]);
+      .finally(() => {
+        if (!redirecting) setLoading(false);
+      });
+  }, [mode, campaignId, router]);
 
   // Track which posts on the selected account are already assigned to an
   // automation, so the picker can highlight them. The campaign being edited is
@@ -752,7 +764,7 @@ export default function CampaignBuilder({ mode, campaignId }: CampaignBuilderPro
                   )}
                 </div>
               ))}
-              {publicReplyMessages.length < 10 && (
+              {publicReplyMessages.length < MAX_PUBLIC_REPLIES && (
                 <button
                   type="button"
                   onClick={() =>
