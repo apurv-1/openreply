@@ -213,8 +213,7 @@ describe("cadence", () => {
   const DAY = 24 * 60 * MIN;
 
   it("polls every 5 minutes, then hourly, then every 6 hours", () => {
-    expect(pollEveryMs(0)).toBe(5 * MIN);
-    expect(pollEveryMs(3 * DAY - 1)).toBe(5 * MIN);
+    expect(pollEveryMs(0)).toBe(60 * MIN);
     expect(pollEveryMs(3 * DAY)).toBe(60 * MIN);
     expect(pollEveryMs(30 * DAY - 1)).toBe(60 * MIN);
     expect(pollEveryMs(30 * DAY)).toBe(6 * 60 * MIN);
@@ -224,8 +223,8 @@ describe("cadence", () => {
     const now = NOW.getTime();
     expect(isDue(null, 0, now)).toBe(true);
     expect(isDue(now - 2 * MIN, 0, now)).toBe(false);
-    // A sweep that ran a few seconds less than 5 minutes ago still counts.
-    expect(isDue(now - 5 * MIN + 10_000, 0, now)).toBe(true);
+    // A sweep that ran a few seconds less than an hour ago still counts as due.
+    expect(isDue(now - 60 * MIN + 10_000, 0, now)).toBe(true);
     expect(isDue(now - 30 * MIN, 10 * DAY, now)).toBe(false);
     expect(isDue(now - 60 * MIN, 10 * DAY, now)).toBe(true);
   });

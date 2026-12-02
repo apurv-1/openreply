@@ -51,7 +51,7 @@ const features = [
   "Email magic-link sign-in",
   "Multiple Instagram accounts",
   "Encrypted tokens at rest",
-  "Webhook + polling reconciliation",
+  "Webhook comment delivery",
   "Queue-backed delivery worker",
   "Per-account rate limiting",
   "Tracked links with click stats",

@@ -62,7 +62,6 @@ const MAX_REPLY_PAGES = 5;
 // A reply that fails this many times is not tried again.
 export const MAX_ATTEMPTS = 3;
 // A new campaign also covers comments made shortly before it was created.
-// Same setting as the Instagram reconciler.
 const LOOKBACK_HOURS = Number(process.env.COMMENT_POLL_LOOKBACK_HOURS ?? 72);
 // Cursor and last-poll keys outlive the slowest cadence many times over.
 const STATE_TTL_SECONDS = 30 * 24 * 60 * 60;
@@ -81,12 +80,11 @@ function maxRepliesPerSweep(): number {
 }
 
 /**
- * How often a campaign is polled, by age: every 5 minutes for 3 days, hourly
- * until 30 days, then every 6 hours. With one new reel a day, listing costs
- * under 1,600 units a day for the first year.
+ * How often a campaign is polled, by age: hourly for 30 days, then every 6
+ * hours. YouTube replies are public replies only, and the links live in the
+ * video description, so a reply an hour late loses nothing.
  */
 export function pollEveryMs(ageMs: number): number {
-  if (ageMs < 3 * DAY_MS) return 5 * MINUTE_MS;
   if (ageMs < 30 * DAY_MS) return HOUR_MS;
   return 6 * HOUR_MS;
 }

@@ -9,7 +9,7 @@ If you would rather have an AI assistant drive most of this, skip to [Set it up 
 OpenReply is two processes and two datastores.
 
 - Web app and API: Next.js. Serves the dashboard, the OAuth callback, and the incoming webhook. Runs well on Vercel.
-- Worker: a long-running Node process (`npm run worker`) that consumes the send queue and runs the polling reconciler. It cannot run on Vercel, because serverless functions are short-lived and a queue consumer has to stay up. Railway, Render, Fly, or any always-on box works.
+- Worker: a long-running Node process (`npm run worker`) that consumes the send queue and polls YouTube reply campaigns. It cannot run on Vercel, because serverless functions are short-lived and a queue consumer has to stay up. Railway, Render, Fly, or any always-on box works.
 - PostgreSQL: campaigns, logs, accounts, sessions.
 - Redis: the BullMQ send queue and the per-account rate limiter.
 
@@ -76,7 +76,7 @@ DATABASE_URL="postgresql://...proxy.rlwy.net.../railway" npm run db:migrate
 3. Deploy. The build runs `prisma generate` before `next build`, so the Prisma client is generated even though it is gitignored.
 4. The daily token-refresh cron is wired up in `vercel.json`.
 
-Note on crons: Vercel's free plan allows each cron to run at most once per day. The repo's crons are set to daily for that reason. The comment polling reconciler does not use a Vercel cron; it runs inside the Railway worker on its own interval, so the free plan is not a constraint there. Set `CRON_SECRET` to at least 32 characters: Vercel sends it as the bearer token on every cron call, and the cron routes refuse every request when it is unset or shorter.
+Note on crons: Vercel's free plan allows each cron to run at most once per day. The repo's crons are set to daily for that reason. The YouTube reply poller does not use a Vercel cron; it runs inside the worker on its own interval, so the free plan is not a constraint there. Set `CRON_SECRET` to at least 32 characters: Vercel sends it as the bearer token on every cron call, and the cron routes refuse every request when it is unset or shorter.
 
 Optional custom domain: if you want `openreply.yoursite.com` instead of the Vercel URL, add it in Vercel under Domains and make it primary. Then update `NEXTAUTH_URL` and the two Meta URLs (Step 7 and Step 8 below) to the new domain, and update the worker's `NEXTAUTH_URL` too, or tracked links in DMs will point at the old domain.
 
@@ -99,7 +99,7 @@ A checkout from before the development file had a project name runs it as `openr
 | `redis` | Redis 7 with a password and append-only persistence. No host port. |
 | `migrate` | Runs `prisma migrate deploy` once per `up`, then exits. `web` and `worker` start only after it succeeds. |
 | `web` | `next start` on port 3000. Published on the Mac at `127.0.0.1:3555` only. Also joins the external `reels` network as `openreply-web`, so other local stacks can call it without leaving the Mac. |
-| `worker` | The DM worker, the Instagram polling reconciler and the YouTube reply poller. |
+| `worker` | The DM worker and the YouTube reply poller. |
 | `cron` | Busybox `crond`. Calls the three cron routes on `web` over the internal network (schedule below). |
 | `cloudflared` | The tunnel. It starts only with the `tunnel` profile, so the rest of the stack runs before a tunnel exists. |
 
@@ -161,8 +161,7 @@ Keep `DATABASE_URL` and `REDIS_URL` pointing at localhost for `npm run dev`.
 On the Mac alone, the dashboard, YouTube reply campaigns and the reel publisher's `/api/v1` calls all work.
 Instagram works only in part, for two reasons:
 
-- Meta cannot reach the Mac, so comment webhooks do not arrive.
-  The worker's polling reconciler still finds new comments every 5 minutes (`COMMENT_POLL_INTERVAL_MS`).
+- Meta cannot reach the Mac, so comment webhooks do not arrive, and Instagram campaigns act on nothing until the tunnel is up.
 - Tracked links in DMs are built from `NEXTAUTH_URL`.
   While it is `http://127.0.0.1:3555`, a DM that contains `{link}` sends the commenter a link that only this Mac can open.
   So do not start an Instagram campaign whose DM has a link until the tunnel is up and `NEXTAUTH_URL` is the public hostname.
@@ -177,7 +176,7 @@ Do this once, in this order, from the checkout you keep.
    - In Vercel, open the project's Settings, then Cron Jobs, and disable them.
    Leave the Vercel web deployment up for now.
    Meta still sends webhooks there and still checks the privacy, terms and data-deletion pages on that domain until you [point Meta at the new hostname](#point-meta-at-the-new-hostname).
-   The old deployment's comment webhooks are no longer acted on once its worker is gone, and the Mac's reconciler picks those comments up instead.
+   The old deployment's comment webhooks are no longer acted on once its worker is gone, so point Meta at the new hostname soon after.
 
 2. Start PostgreSQL on its own:
 
@@ -319,21 +318,14 @@ Copy `.env.example` to `.env` for local work, or set these in Vercel and Railway
 
 `ENCRYPTION_KEY` must be exactly 64 hex characters or the app throws on boot.
 
-Optional, for tuning the polling reconciler (defaults are fine to start):
-
-| Variable | Default | What it does |
-| --- | --- | --- |
-| `COMMENT_POLL_INTERVAL_MS` | `300000` | How often the worker sweeps for missed comments (5 min). |
-| `COMMENT_POLL_MAX_PER_SWEEP` | `30` | Max new comments each campaign acts on per sweep. Keep it conservative; higher gets closer to Instagram's rate limits. |
-| `COMMENT_POLL_LOOKBACK_HOURS` | `72` | How far back a sweep considers comments. YouTube campaigns use it too. |
-
 Optional, for YouTube reply campaigns:
 
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | none | The Google OAuth client. Without them the Connect YouTube button reports the missing names. |
 | `GOOGLE_REDIRECT_URI` | none | Where Google returns after sign-in. A loopback address for a Desktop client. |
-| `YOUTUBE_POLL_INTERVAL_MS` | `300000` | How often the worker's YouTube sweep runs (5 min). Each campaign also has its own cadence by age. |
+| `YOUTUBE_POLL_INTERVAL_MS` | `3600000` | How often the worker's YouTube sweep runs (1 hour). Campaigns older than 30 days are polled every 6 hours. |
+| `COMMENT_POLL_LOOKBACK_HOURS` | `72` | How far before a new campaign's creation the YouTube sweep looks for comments. |
 | `YOUTUBE_DAILY_QUOTA_CAP` | `8000` | The YouTube Data API units openreply may use per day, out of the project's 10,000. |
 | `YOUTUBE_MAX_REPLIES_PER_SWEEP` | `20` | Max replies one sweep sends across all campaigns (50 units each). |
 
@@ -476,7 +468,7 @@ Meta's `/me` returns two IDs. The `id` field is app-scoped. The `user_id` field 
 
 Hit `/api/health` any time. It reports the database, Redis, queue, and worker heartbeat. If `worker.healthy` is false, the worker is not running or cannot reach Redis, and no DM will send even though webhooks are being received.
 
-If you want to inspect where a comment stopped, the Postgres tables tell you: `WebhookEvent` for delivery, `DmLog` for send status and errors, `OperationalEvent` for worker crashes and the polling reconciler's sweep logs.
+If you want to inspect where a comment stopped, the Postgres tables tell you: `WebhookEvent` for delivery, `DmLog` for send status and errors, `OperationalEvent` for worker crashes and YouTube sweep errors.
 
 ## Local development
 

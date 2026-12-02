@@ -1,17 +1,11 @@
 import { createDMWorker } from "@/lib/queue/dm-worker";
 import { recordWorkerHeartbeat } from "@/lib/ops/worker-health";
-import { reconcileComments } from "@/lib/polling/comment-reconciler";
 import { pollYouTubeCampaigns } from "@/lib/youtube/poller";
 import os from "node:os";
 
 const worker = createDMWorker();
 const startedAt = new Date().toISOString();
 const HEARTBEAT_INTERVAL_MS = 30_000;
-// Polling safety net for comments that webhooks miss. Runs in the worker because
-// it must fire every few minutes and Vercel's free crons only run once a day.
-const POLL_INTERVAL_MS = Number(
-  process.env.COMMENT_POLL_INTERVAL_MS ?? 5 * 60_000
-);
 
 console.log("[DM Worker] Started");
 
@@ -31,24 +25,15 @@ async function heartbeat() {
 void heartbeat();
 const heartbeatTimer = setInterval(() => void heartbeat(), HEARTBEAT_INTERVAL_MS);
 
-async function poll() {
-  try {
-    await reconcileComments();
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "Unknown error";
-    console.error("[DM Worker] Comment reconciliation failed:", message);
-  }
-}
+// Instagram comments arrive only by webhook (app/api/webhook/route.ts). The
+// polling sweep that used to back it up was removed on 2 Dec 2026: in its last
+// 7 days it matched no comment the webhook had missed.
 
-// Kick off one sweep shortly after boot, then on a fixed interval.
-setTimeout(() => void poll(), 10_000);
-const pollTimer = setInterval(() => void poll(), POLL_INTERVAL_MS);
-
-// YouTube has no comment webhooks, so YouTube reply campaigns are polled. Each
-// campaign has its own cadence inside the sweep (lib/youtube/poller.ts); this
-// interval is only how often the sweep looks.
+// YouTube has no comment webhooks, so YouTube reply campaigns are polled, once
+// an hour. Each campaign also has its own cadence inside the sweep
+// (lib/youtube/poller.ts).
 const YOUTUBE_POLL_INTERVAL_MS = Number(
-  process.env.YOUTUBE_POLL_INTERVAL_MS ?? 5 * 60_000
+  process.env.YOUTUBE_POLL_INTERVAL_MS ?? 60 * 60_000
 );
 let youtubeSweepRunning = false;
 
@@ -78,7 +63,6 @@ const youtubePollTimer = setInterval(
 async function shutdown(signal: string) {
   console.log(`[DM Worker] ${signal} received, closing worker`);
   clearInterval(heartbeatTimer);
-  clearInterval(pollTimer);
   clearTimeout(youtubeStartTimer);
   clearInterval(youtubePollTimer);
   await worker.close();

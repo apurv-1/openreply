@@ -27,7 +27,7 @@ For the step-by-step setup, see [setup.md](setup.md).
 - **Web app + API** (`npm run dev` / `npm start`): Next.js. Serves the dashboard,
   the OAuth callback, and the incoming webhook. Serverless-friendly; runs on Vercel.
 - **Worker** (`npm run worker`): a long-running Node process. Consumes the send
-  queue, sends the DMs, runs the polling reconciler, and performs the follow-gate
+  queue, sends the DMs, polls YouTube hourly, and performs the follow-gate
   `is_user_follow_business` checks. **Must stay always-on**, so it cannot run on
   Vercel — it needs an always-on host.
 - **PostgreSQL**: campaigns, DM logs, accounts, sessions, tracked links, click events.
