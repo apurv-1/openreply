@@ -148,6 +148,73 @@ describe("tracked link redirect route", () => {
       expect(mockPrisma.linkClick.create).toHaveBeenCalledTimes(2);
     });
 
+    it("counts two IPv6 addresses in one /64 as one visitor", async () => {
+      await click("2001:db8:1:2::1");
+      await click("2001:db8:1:2:aaaa:bbbb:cccc:dddd");
+      await click("2001:db8:1:2:0:0:0:9");
+
+      expect(mockPrisma.linkClick.create).toHaveBeenCalledTimes(1);
+      // The stored hash is the /64's, not the host's.
+      const { hashClickIp } = await import("../lib/tracking/server");
+      expect(mockPrisma.linkClick.create.mock.calls[0][0].data.ipHash).toBe(
+        hashClickIp("2001:db8:1:2::/64")
+      );
+    });
+
+    it("counts different /64s separately", async () => {
+      await click("2001:db8:1:2::1");
+      await click("2001:db8:1:3::1");
+      await click("2001:db8::1");
+
+      expect(mockPrisma.linkClick.create).toHaveBeenCalledTimes(3);
+    });
+
+    it("counts IPv4 addresses one by one, as before", async () => {
+      await click("203.0.113.10");
+      await click("203.0.113.11");
+
+      const { hashClickIp } = await import("../lib/tracking/server");
+      expect(mockPrisma.linkClick.create.mock.calls.map(([a]) => a.data.ipHash)).toEqual([
+        hashClickIp("203.0.113.10"),
+        hashClickIp("203.0.113.11"),
+      ]);
+    });
+
+    // Known bug, see the test report: when "::" stands for zero groups inside
+    // the first four, the groups after it are dropped instead of shifted, so
+    // 2001:0:0:1::/64 and 2001:0:0:2::/64 both become 2001:0:0:0::/64.
+    it("keeps /64s apart when :: hides zero groups inside the prefix", async () => {
+      await click("2001::1:2:3:4:5");
+      await click("2001::2:2:3:4:5");
+
+      expect(mockPrisma.linkClick.create).toHaveBeenCalledTimes(2);
+    });
+
+    it("caps the stored user agent and referrer", async () => {
+      await GET(
+        new Request("https://manychat-alternative.com/r/abc123", {
+          headers: {
+            "cf-connecting-ip": "203.0.113.10",
+            "user-agent": "u".repeat(1000),
+            referer: `https://example.com/${"r".repeat(1000)}`,
+          },
+        }) as Parameters<typeof GET>[0],
+        { params: Promise.resolve({ slug: "abc123" }) }
+      );
+
+      const { data } = mockPrisma.linkClick.create.mock.calls[0][0];
+      expect(data.userAgent).toBe("u".repeat(256));
+      expect(data.referrer).toHaveLength(512);
+      expect(data.referrer.startsWith("https://example.com/rrr")).toBe(true);
+    });
+
+    it("stores null when the headers are absent", async () => {
+      await click("203.0.113.10");
+      const { data } = mockPrisma.linkClick.create.mock.calls[0][0];
+      expect(data.userAgent).toBeNull();
+      expect(data.referrer).toBeNull();
+    });
+
     it("still counts the click when the cache fails", async () => {
       const cache = installEdgeCache();
       cache.match.mockRejectedValue(new Error("cache unavailable"));

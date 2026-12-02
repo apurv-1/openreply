@@ -31,6 +31,8 @@ export interface EnqueueOptions {
   attempt?: number;
   /** Where a continued job resumes (ContinueLater). */
   cursor?: string;
+  /** Continuations so far, carried so a chain of them stays bounded. */
+  continuations?: number;
 }
 
 export async function enqueueDm(job: DmQueueJob, options: EnqueueOptions): Promise<void> {
@@ -39,6 +41,7 @@ export async function enqueueDm(job: DmQueueJob, options: EnqueueOptions): Promi
     attempt: options.attempt ?? 1,
     job,
     ...(options.cursor !== undefined ? { cursor: options.cursor } : {}),
+    ...(options.continuations ? { continuations: options.continuations } : {}),
   };
   await cloudflareEnv().DM_QUEUE.send(body, {
     delaySeconds: delaySeconds(options.delayMs),
@@ -70,6 +73,7 @@ export async function enqueueScheduled(
     attempt: options.attempt ?? 1,
     job,
     ...(options.cursor !== undefined ? { cursor: options.cursor } : {}),
+    ...(options.continuations ? { continuations: options.continuations } : {}),
   };
   await cloudflareEnv().JOBS_QUEUE.send(body, {
     delaySeconds: delaySeconds(options.delayMs),

@@ -28,7 +28,7 @@ import {
 } from "@/lib/billing/usage";
 import { ContinueLater, hasBudgetFor } from "@/lib/cloudflare/budget";
 import { LockUnavailableError } from "@/lib/cloudflare/coordinator";
-import { sendOnce, UNKNOWN_OUTCOME } from "./send-once";
+import { hasMarker, markSending, sendOnce, UNKNOWN_OUTCOME } from "./send-once";
 import { reserveInstagramPublicReply } from "@/lib/campaigns/reply-rotation";
 import { writeReply } from "@/lib/replies/writer";
 import { asInstagramCampaign } from "@/lib/campaigns/platform";
@@ -489,93 +489,102 @@ async function processComment(job: DmJobRun<ProcessCommentJob>): Promise<void> {
     }
 
     try {
-      if (useOpeningDm) {
-        const openingText = renderMessageWithTracking({
-          message: automation.openingDmMessage as string,
-          commenterName,
-          trackedLinks: [],
-        });
-        await sendPrivateReplyWithButton(
-          accessToken,
-          automation.instagramAccount.instagramId,
-          commentId,
-          openingText,
-          automation.openingDmButtonLabel as string,
-          automation.requireFollow
-            ? `followcheck:${automation.id}`
-            : `reveal:${automation.id}`
-        );
-      } else if (sendFollowPrompt) {
-        const promptText = renderMessageWithoutLink({
-          message:
-            automation.followPromptMessage ||
-            DEFAULT_FOLLOW_PROMPT,
-          commenterName,
-        });
-        await sendPrivateReplyWithButton(
-          accessToken,
-          automation.instagramAccount.instagramId,
-          commentId,
-          promptText,
-          automation.followPromptButtonLabel || DEFAULT_FOLLOW_BUTTON,
-          `followcheck:${automation.id}`
-        );
-      } else if (automation.trackedLinks.length > 0) {
-        // Try button template first; if Meta rejects it, fall back to inline links.
-        const bodyText =
-          renderMessageWithoutLink({
-            message: automation.dmMessage,
-            commenterName,
-          }) || "Here's your link:";
-        const buttons = buildLinkButtons(
-          automation.trackedLinks,
-          automation.linkButtonLabel
-        );
+      // Instagram takes one private reply per comment, so a second send
+      // fails rather than duplicating; the marker also lets a run killed
+      // after the send record it as sent instead of as a failure.
+      const dm = await sendOnce(
+        instagramAccountId,
+        `private-reply:${automation.id}:${commentId}`,
+        async () => {
+          if (useOpeningDm) {
+            const openingText = renderMessageWithTracking({
+              message: automation.openingDmMessage as string,
+              commenterName,
+              trackedLinks: [],
+            });
+            await sendPrivateReplyWithButton(
+              accessToken,
+              automation.instagramAccount.instagramId,
+              commentId,
+              openingText,
+              automation.openingDmButtonLabel as string,
+              automation.requireFollow
+                ? `followcheck:${automation.id}`
+                : `reveal:${automation.id}`
+            );
+          } else if (sendFollowPrompt) {
+            const promptText = renderMessageWithoutLink({
+              message:
+                automation.followPromptMessage ||
+                DEFAULT_FOLLOW_PROMPT,
+              commenterName,
+            });
+            await sendPrivateReplyWithButton(
+              accessToken,
+              automation.instagramAccount.instagramId,
+              commentId,
+              promptText,
+              automation.followPromptButtonLabel || DEFAULT_FOLLOW_BUTTON,
+              `followcheck:${automation.id}`
+            );
+          } else if (automation.trackedLinks.length > 0) {
+            // Try button template first; if Meta rejects it, fall back to inline links.
+            const bodyText =
+              renderMessageWithoutLink({
+                message: automation.dmMessage,
+                commenterName,
+              }) || "Here's your link:";
+            const buttons = buildLinkButtons(
+              automation.trackedLinks,
+              automation.linkButtonLabel
+            );
 
-        try {
-          await sendPrivateReplyWithLinkButton(
-            accessToken,
-            automation.instagramAccount.instagramId,
-            commentId,
-            bodyText,
-            buttons
-          );
-        } catch (buttonError) {
-          // Only a rejection from Instagram means the button DM did not go
-          // out. A timeout or network error may have delivered it, and the
-          // inline fallback would then be a second DM.
-          if (!(buttonError instanceof MetaApiError)) throw buttonError;
-          // Button template rejected; send as text with inline links instead.
-          console.log(
-            "[DM Worker] Button template rejected, falling back to inline link:",
-            formatError(buttonError)
-          );
-          const fallbackMessage = buildInlineLinkFallback(
-            automation.dmMessage,
-            commenterName,
-            automation.trackedLinks,
-            bodyText
-          );
-          await sendPrivateReply(
-            accessToken,
-            automation.instagramAccount.instagramId,
-            commentId,
-            fallbackMessage
-          );
+            try {
+              await sendPrivateReplyWithLinkButton(
+                accessToken,
+                automation.instagramAccount.instagramId,
+                commentId,
+                bodyText,
+                buttons
+              );
+            } catch (buttonError) {
+              // Only a rejection from Instagram means the button DM did not go
+              // out. A timeout or network error may have delivered it, and the
+              // inline fallback would then be a second DM.
+              if (!(buttonError instanceof MetaApiError)) throw buttonError;
+              // Button template rejected; send as text with inline links instead.
+              console.log(
+                "[DM Worker] Button template rejected, falling back to inline link:",
+                formatError(buttonError)
+              );
+              const fallbackMessage = buildInlineLinkFallback(
+                automation.dmMessage,
+                commenterName,
+                automation.trackedLinks,
+                bodyText
+              );
+              await sendPrivateReply(
+                accessToken,
+                automation.instagramAccount.instagramId,
+                commentId,
+                fallbackMessage
+              );
+            }
+          } else {
+            const dmMessage = renderMessageWithTracking({
+              message: automation.dmMessage,
+              commenterName,
+              trackedLinks: automation.trackedLinks,
+            });
+            await sendPrivateReply(
+              accessToken,
+              automation.instagramAccount.instagramId,
+              commentId,
+              dmMessage
+            );
+          }
         }
-      } else {
-        const dmMessage = renderMessageWithTracking({
-          message: automation.dmMessage,
-          commenterName,
-          trackedLinks: automation.trackedLinks,
-        });
-        await sendPrivateReply(
-          accessToken,
-          automation.instagramAccount.instagramId,
-          commentId,
-          dmMessage
-        );
-      }
+      );
 
       await prisma.dmLog.update({
         where: {
@@ -587,7 +596,7 @@ async function processComment(job: DmJobRun<ProcessCommentJob>): Promise<void> {
         data: {
           status: "SENT",
           dmSentAt: new Date(),
-          errorMessage: null,
+          errorMessage: dm.sent ? null : UNKNOWN_OUTCOME,
         },
       });
     } catch (error) {
@@ -767,6 +776,13 @@ async function processPostback(job: DmJobRun<ProcessPostbackJob>): Promise<void>
   // instead of only firing once per person.
   const dedupeId = `reveal:${userId}`;
 
+  // Every tap and the read fallback share this marker. A tap sets it and
+  // sends regardless, since taps re-send on purpose. The fallback sends only
+  // when no tap or earlier fallback has, even one whose run was killed before
+  // it could write the DM log.
+  const revealMarker = `reveal-any:${automationId}:${userId}`;
+  if (fallback && (await hasMarker(instagramAccountId, revealMarker))) return;
+
   if (fallback) {
     const existingReveal = await prisma.dmLog.findUnique({
       where: {
@@ -858,64 +874,69 @@ async function processPostback(job: DmJobRun<ProcessPostbackJob>): Promise<void>
   try {
     // A tap's job id marks the reveal, so a run killed after the send does
     // not DM the same person twice (lib/queue/send-once.ts).
-    const reveal = await sendOnce(instagramAccountId, `reveal:${job.id}`, async () => {
-      if (automation.trackedLinks.length > 0) {
-        // Try button template first; if Meta rejects it, fall back to inline links.
-        const bodyText =
-          renderMessageWithoutLink({
+    if (!fallback) await markSending(instagramAccountId, revealMarker);
+    const reveal = await sendOnce(
+      instagramAccountId,
+      fallback ? revealMarker : `reveal:${job.id}`,
+      async () => {
+        if (automation.trackedLinks.length > 0) {
+          // Try button template first; if Meta rejects it, fall back to inline links.
+          const bodyText =
+            renderMessageWithoutLink({
+              message: automation.dmMessage,
+              commenterName,
+            }) || "Here's your link:";
+          const buttons = buildLinkButtons(
+            automation.trackedLinks,
+            automation.linkButtonLabel
+          );
+
+          try {
+            await sendDirectMessageWithLinkButton(
+              accessToken,
+              automation.instagramAccount.instagramId,
+              userId,
+              bodyText,
+              buttons
+            );
+          } catch (buttonError) {
+            // Only a rejection from Instagram means the button DM did not go
+            // out. A timeout or network error may have delivered it, and the
+            // inline fallback would then be a second DM.
+            if (!(buttonError instanceof MetaApiError)) throw buttonError;
+            // Button template rejected; send as text with inline links instead.
+            console.log(
+              "[DM Worker] Button template rejected in postback, falling back to inline link:",
+              formatError(buttonError)
+            );
+            const fallbackMessage = buildInlineLinkFallback(
+              automation.dmMessage,
+              commenterName,
+              automation.trackedLinks,
+              bodyText
+            );
+            await sendDirectMessage(
+              accessToken,
+              automation.instagramAccount.instagramId,
+              userId,
+              fallbackMessage
+            );
+          }
+        } else {
+          const revealMessage = renderMessageWithTracking({
             message: automation.dmMessage,
             commenterName,
-          }) || "Here's your link:";
-        const buttons = buildLinkButtons(
-          automation.trackedLinks,
-          automation.linkButtonLabel
-        );
-
-        try {
-          await sendDirectMessageWithLinkButton(
-            accessToken,
-            automation.instagramAccount.instagramId,
-            userId,
-            bodyText,
-            buttons
-          );
-        } catch (buttonError) {
-          // Only a rejection from Instagram means the button DM did not go
-          // out. A timeout or network error may have delivered it, and the
-          // inline fallback would then be a second DM.
-          if (!(buttonError instanceof MetaApiError)) throw buttonError;
-          // Button template rejected; send as text with inline links instead.
-          console.log(
-            "[DM Worker] Button template rejected in postback, falling back to inline link:",
-            formatError(buttonError)
-          );
-          const fallbackMessage = buildInlineLinkFallback(
-            automation.dmMessage,
-            commenterName,
-            automation.trackedLinks,
-            bodyText
-          );
+            trackedLinks: automation.trackedLinks,
+          });
           await sendDirectMessage(
             accessToken,
             automation.instagramAccount.instagramId,
             userId,
-            fallbackMessage
+            revealMessage
           );
         }
-      } else {
-        const revealMessage = renderMessageWithTracking({
-          message: automation.dmMessage,
-          commenterName,
-          trackedLinks: automation.trackedLinks,
-        });
-        await sendDirectMessage(
-          accessToken,
-          automation.instagramAccount.instagramId,
-          userId,
-          revealMessage
-        );
       }
-    });
+    );
     // Optional appreciation follow-up: once the link has been delivered on a
     // confirmed follow, send a short thank-you. Best-effort — a failure here
     // must not flip the reveal (already sent) to a failed state.

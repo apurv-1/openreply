@@ -114,7 +114,16 @@ The Mac stack is unchanged apart from being stopped.
    Traffic goes back through the tunnel at once.
    Keep outbound on: messages still in the Cloudflare queues are real comments, and with outbound off they would be handled as dry runs and recorded as sent.
 2. Watch `npx wrangler queues list` (or `npx wrangler tail`) until `openreply-dm` has no backlog, then set `OUTBOUND_ENABLED` to `"false"` and deploy again.
-3. `docker compose -f compose.production.yml up -d` in the main checkout.
+3. Copy the YouTube poller's cursors back to the Mac, so it does not sweep comments Cloudflare already answered.
+   Start Redis alone, copy, then start the rest:
+
+   ```bash
+   docker compose -f compose.production.yml up -d redis
+   node scripts/sync-youtube-state-to-redis.mjs --execute
+   docker compose -f compose.production.yml up -d
+   ```
+
+   Run the script from this branch's checkout; the compose commands run in the main checkout.
 4. The publisher's `move` is one way: its queue now lives in its Durable Object.
    To post from the Mac again, re-add the queued reels there with `bin/schedule add`.
 

@@ -84,9 +84,11 @@ export class FakeCoordinator implements CoordinatorStub {
       owner: string,
       leaseMs: number,
       maxStarts: number,
-      startsTtlMs: number
+      startsTtlMs: number,
+      attempt = 1
     ): Promise<"duplicate" | "busy" | "exhausted" | "started"> => {
       if (this.read(`done:${id}`) !== null) return "duplicate";
+      if (attempt < (Number(this.read(`next:${id}`)) || 0)) return "duplicate";
       const holder = this.read(`lease:${id}`);
       if (holder !== null && holder !== owner) return "busy";
       this.write(`lease:${id}`, owner, leaseMs);
@@ -97,11 +99,20 @@ export class FakeCoordinator implements CoordinatorStub {
     }
   );
 
-  finishJob = vi.fn(async (id: string, owner: string, doneTtlMs: number | null) => {
+  finishJob = vi.fn(
+    async (
+      id: string,
+      owner: string,
+      doneTtlMs: number | null,
+      nextAttempt: number | null = null,
+      nextTtlMs = 24 * 60 * 60 * 1000
+    ) => {
     if (doneTtlMs !== null) this.write(`done:${id}`, "1", doneTtlMs);
+    if (nextAttempt !== null) this.write(`next:${id}`, String(nextAttempt), nextTtlMs);
     this.entries.delete(`starts:${id}`);
     if (this.read(`lease:${id}`) === owner) this.entries.delete(`lease:${id}`);
-  });
+    }
+  );
 
   release = vi.fn(async (lock: string, owner: string) => {
     if (this.read(lock) === owner) this.entries.delete(lock);

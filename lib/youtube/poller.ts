@@ -252,7 +252,8 @@ type Outcome = "done" | "retry" | "stop";
 
 /**
  * Whether the channel has already replied to this comment. Returns null when
- * the sweep was stopped for quota while checking.
+ * the sweep was stopped for quota while checking, and "unknown" when the
+ * invocation ran short of subrequests before the check could finish.
  *
  * The thread carries at most five replies. A reply that timed out, or whose
  * result was never recorded, may still have been posted, so for a comment this
@@ -265,7 +266,7 @@ async function channelHasReplied(
   thread: YouTubeCommentThread,
   triedBefore: boolean,
   sweep: Sweep
-): Promise<boolean | null> {
+): Promise<boolean | null | "unknown"> {
   const byChannel = (reply: YouTubeComment) =>
     reply.snippet.authorChannelId?.value === channel.channelId;
   const inline = thread.replies?.comments ?? [];
@@ -277,9 +278,10 @@ async function channelHasReplied(
   const parentId = thread.snippet.topLevelComment.id;
   let pageToken: string | undefined;
   for (let page = 0; page < MAX_REPLY_PAGES; page += 1) {
-    if (!hasBudgetFor(PER_REPLY_PAGE + PER_COMMENT + FINISH_RESERVE)) {
-      throw new ContinueLater("YouTube reply check needs a fresh budget");
-    }
+    // Out of subrequests mid-check: the answer is unknown, so the comment is
+    // held for the next sweep. A continuation would start this same check over
+    // and might never get further.
+    if (!hasBudgetFor(PER_REPLY_PAGE + PER_COMMENT + FINISH_RESERVE)) return "unknown";
     if (!(await spend(LIST_COST, sweep))) return null;
     let result: Awaited<ReturnType<typeof listReplies>>;
     try {
@@ -343,6 +345,12 @@ async function handleThread(
     sweep
   );
   if (replied === null) return "stop";
+  if (replied === "unknown") {
+    stat.warnings.push(
+      `Comment ${comment.id} has too many replies to check in one run; held for the next sweep`
+    );
+    return "retry";
+  }
   if (replied) {
     // The reply went out but recording it did not, or the request timed out
     // after Google accepted it. Record it as sent now.

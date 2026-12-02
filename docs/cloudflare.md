@@ -41,19 +41,23 @@ Cloudflare Queues deliver every message at least once and have no job ids.
 - A job that succeeded is never run again for a week, through a done marker.
   A webhook that Meta delivers twice is dropped this way.
 - A failed DM job is tried three times in all, 5, 15 and 45 minutes apart.
-  After the last try, the failure is written to `OperationalEvent` and shows on the diagnostics page.
+  After the last try, the failure is written to `OperationalEvent` and shows on the diagnostics page, and the job is marked done so no stray copy starts its retries over.
+  The Coordinator also records which attempt comes next, so a stray older copy that arrives during the retries is dropped.
 - A job that keeps getting killed by a Worker limit never reaches its error handling.
   The Coordinator counts its unfinished starts, and after four the job is recorded as failed and dropped instead of rerunning forever.
+- A job that continues in a new message (`ContinueLater`) must make progress each time, and carries a count; after 40 continuations it is recorded as failed.
 
 If the app cannot take a message at all, for example because D1 or the Coordinator is down or out of its daily quota, Cloudflare redelivers it.
-The delay doubles from a minute to an hour, for about a day, which is the free plan's retention.
-A message that still fails goes to `openreply-dead`, whose consumer records it as an `OperationalEvent`.
+The delay doubles from a minute to an hour, for about 15 hours, inside the free plan's 24-hour retention.
+A message that still fails goes to `openreply-dead`, whose consumer logs its ids and records it as an `OperationalEvent`.
 
 Within a job, the existing checks still apply.
 `DmLog` holds one row per campaign and comment, and a comment whose DM is `SENT` is never sent again.
 Instagram itself also accepts only one private reply per comment.
-Sends that Instagram does not deduplicate are guarded by a marker written before the send (`lib/queue/send-once.ts`): public comment replies, written replies, and direct messages after a button tap.
-If a run is killed after such a send, the retry finds the marker and does not send again; a missing reply is preferred to a duplicate.
+Every send is guarded by a marker written before it (`lib/queue/send-once.ts`): the comment's DM, public comment replies, written replies, and direct messages after a button tap.
+If a run is killed after a send, the retry finds the marker and does not send again; a missing reply is preferred to a duplicate.
+A marker is removed only when Instagram answered with an error, which means nothing was sent.
+Button taps re-send the reveal on purpose, but they share one marker per campaign and person with the five-minute read fallback, so the fallback never adds a second reveal.
 
 The cron tick queues these jobs, by the tick's scheduled time in UTC:
 

@@ -1445,3 +1445,130 @@ describe("DM Worker - budget checks before each send", () => {
     expect(await fakeCoordinator("sends:ig_456").get("reveal:postback_job_001")).toBeNull();
   });
 });
+
+describe("DM Worker - comment DM and reveal markers", () => {
+  const markers = () => fakeCoordinator("sends:ig_456");
+  const dmLogWhere = {
+    automationId_commentId: { automationId: "auto_789", commentId: "comment_555" },
+  };
+  const tap = (id = "postback_job_001") => ({
+    ...createMockPostbackJob(),
+    id,
+  });
+  const readFallback = () => ({
+    ...createMockPostbackJob({
+      instagramAccountId: "ig_456",
+      userId: "commenter_999",
+      payload: "reveal:auto_789",
+      fallback: true,
+    }),
+    id: "read_fallback_ig_456_commenter_999_auto_789",
+  });
+
+  beforeEach(() => {
+    mockPrisma.automation.findFirst.mockResolvedValue({ ...mockAutomation, trackedLinks: [] });
+  });
+
+  it("marks the comment DM before sending it", async () => {
+    await getProcessor()(createMockJob());
+
+    expect(mockSendPrivateReply).toHaveBeenCalledTimes(1);
+    expect(await markers().get("private-reply:auto_789:comment_555")).not.toBeNull();
+    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith({
+      where: dmLogWhere,
+      data: { status: "SENT", dmSentAt: expect.any(Date), errorMessage: null },
+    });
+  });
+
+  it("sends no comment DM after a run that may have sent it, and records it as SENT", async () => {
+    await markers().put("private-reply:auto_789:comment_555", "earlier", 60_000);
+
+    await getProcessor()(createMockJob());
+
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+    expect(mockSendPrivateReplyWithLinkButton).not.toHaveBeenCalled();
+    expect(mockSendPrivateReplyWithButton).not.toHaveBeenCalled();
+    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith({
+      where: dmLogWhere,
+      data: { status: "SENT", dmSentAt: expect.any(Date), errorMessage: UNKNOWN_OUTCOME },
+    });
+    // Counted as sent, so the usage slot is kept.
+    expect(mockReleaseWorkspaceDMReservation).not.toHaveBeenCalled();
+  });
+
+  it("does not send the inline fallback when the button DM timed out", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([
+      {
+        ...mockAutomation,
+        trackedLinks: [{ slug: "abc", label: "Primary", destinationUrl: "https://x.com" }],
+      },
+    ]);
+    mockSendPrivateReplyWithLinkButton.mockRejectedValueOnce(new TypeError("fetch failed"));
+
+    await expect(getProcessor()(createMockJob())).rejects.toThrow("fetch failed");
+
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+    // The button DM may have gone out, so the marker stays.
+    expect(await markers().get("private-reply:auto_789:comment_555")).not.toBeNull();
+  });
+
+  it("marks every tap as a reveal on its way, then sends", async () => {
+    await getProcessor()(tap());
+
+    expect(mockSendDirectMessage).toHaveBeenCalledTimes(1);
+    expect(await markers().get("reveal-any:auto_789:commenter_999")).not.toBeNull();
+    expect(await markers().get("reveal:postback_job_001")).not.toBeNull();
+    expect(markers().put.mock.invocationCallOrder[0]).toBeLessThan(
+      mockSendDirectMessage.mock.invocationCallOrder[0]
+    );
+  });
+
+  it("sends nothing from the read fallback after a tap whose run was killed", async () => {
+    // The tap marked the reveal, then died before writing any DM log.
+    await markers().put("reveal-any:auto_789:commenter_999", "tap", 60_000);
+    mockPrisma.dmLog.findUnique.mockResolvedValue(null);
+
+    await getProcessor()(readFallback());
+
+    expect(mockSendDirectMessage).not.toHaveBeenCalled();
+    expect(mockReserveWorkspaceDMSend).not.toHaveBeenCalled();
+    expect(mockPrisma.dmLog.upsert).not.toHaveBeenCalled();
+  });
+
+  it("sends nothing from the read fallback after a completed tap", async () => {
+    await getProcessor()(tap());
+    expect(mockSendDirectMessage).toHaveBeenCalledTimes(1);
+
+    await getProcessor()(readFallback());
+
+    expect(mockSendDirectMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("re-sends the reveal on a second tap", async () => {
+    await getProcessor()(tap("postback_job_001"));
+    await getProcessor()(tap("postback_job_002"));
+
+    expect(mockSendDirectMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it("sends the read fallback once, marking the shared reveal", async () => {
+    await getProcessor()(readFallback());
+    expect(mockSendDirectMessage).toHaveBeenCalledTimes(1);
+    expect(await markers().get("reveal-any:auto_789:commenter_999")).not.toBeNull();
+
+    // A second fallback, or a redelivery, sends nothing.
+    await getProcessor()(readFallback());
+    expect(mockSendDirectMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("lets the read fallback try again after Instagram refused it", async () => {
+    mockSendDirectMessage.mockRejectedValueOnce(
+      new MetaApiError(100, undefined, undefined, "Invalid parameter")
+    );
+    await expect(getProcessor()(readFallback())).rejects.toThrow("Invalid parameter");
+    expect(await markers().get("reveal-any:auto_789:commenter_999")).toBeNull();
+
+    await getProcessor()(readFallback());
+    expect(mockSendDirectMessage).toHaveBeenCalledTimes(2);
+  });
+});

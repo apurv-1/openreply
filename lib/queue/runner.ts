@@ -40,6 +40,10 @@ const DONE_TTL_MS = 7 * 24 * 60 * MINUTE_MS;
 const BUSY_RETRY_MS = 5 * MINUTE_MS;
 // Runs that may start and never finish before the job is given up on.
 export const MAX_UNFINISHED_STARTS = 4;
+// Continuations one job may chain. Each continuation must make progress, so
+// this is far above any real job; it only stops a job that has stopped
+// progressing from looping and spending the day's queue operations.
+export const MAX_CONTINUATIONS = 40;
 
 export const DM_BACKOFF_MS = [5 * MINUTE_MS, 15 * MINUTE_MS, 45 * MINUTE_MS];
 export const DM_MAX_ATTEMPTS = 3;
@@ -61,9 +65,16 @@ async function resend(
   envelope: Envelope,
   attempt: number,
   delayMs: number,
-  cursor?: string
+  cursor?: string,
+  continuations?: number
 ): Promise<void> {
-  const options = { id: envelope.id, attempt, delayMs, cursor };
+  const options = {
+    id: envelope.id,
+    attempt,
+    delayMs,
+    cursor,
+    ...(continuations ? { continuations } : {}),
+  };
   if (queue === "dm") {
     await enqueueDm(envelope.job as DmQueueJob, options);
   } else {
@@ -87,7 +98,7 @@ export async function recordDeadLetter(envelope: Envelope): Promise<void> {
     data: {
       source: "WORKER",
       level: "ERROR",
-      message: `Queue message ${envelope.id} was dropped after a day of failed deliveries`,
+      message: `Queue message ${envelope.id} was dropped after about 15 hours of failed deliveries`,
       payload: {
         jobId: envelope.id,
         job: job.name,
@@ -112,11 +123,19 @@ export async function runQueueMessage(
     owner,
     LEASE_MS,
     MAX_UNFINISHED_STARTS,
-    DONE_TTL_MS
+    DONE_TTL_MS,
+    envelope.attempt
   );
   if (begun === "duplicate") return "duplicate";
   if (begun === "busy") {
-    await resend(queue, envelope, envelope.attempt, BUSY_RETRY_MS, envelope.cursor);
+    await resend(
+      queue,
+      envelope,
+      envelope.attempt,
+      BUSY_RETRY_MS,
+      envelope.cursor,
+      envelope.continuations
+    );
     return "busy";
   }
   if (begun === "exhausted") {
@@ -139,10 +158,20 @@ export async function runQueueMessage(
   } catch (thrown) {
     const error = asError(thrown);
     if (error instanceof ContinueLater) {
+      const continuations = (envelope.continuations ?? 0) + 1;
+      if (continuations > MAX_CONTINUATIONS) {
+        await recordFailure(
+          queue,
+          envelope,
+          new Error(`stopped after ${MAX_CONTINUATIONS} continuations without finishing`)
+        );
+        await jobs.finishJob(envelope.id, owner, DONE_TTL_MS);
+        return "failed";
+      }
       // Finish this run first, or the continuation, which may start at once on
       // another consumer, would find the lease held and wait five minutes.
       await jobs.finishJob(envelope.id, owner, null);
-      await resend(queue, envelope, envelope.attempt, 0, error.cursor);
+      await resend(queue, envelope, envelope.attempt, 0, error.cursor, continuations);
       return "continued";
     }
     const maxAttempts = queue === "dm" ? DM_MAX_ATTEMPTS : SCHEDULED_MAX_ATTEMPTS;
@@ -151,13 +180,23 @@ export async function runQueueMessage(
       error.message
     );
     if (envelope.attempt < maxAttempts) {
-      await jobs.finishJob(envelope.id, owner, null);
+      // The retry is sent first. Only then is the next attempt recorded,
+      // which turns a stray older copy into a duplicate; if the send fails,
+      // the redelivered copy of this attempt must still be able to run.
       const delayMs = DM_BACKOFF_MS[Math.min(envelope.attempt - 1, DM_BACKOFF_MS.length - 1)];
-      await resend(queue, envelope, envelope.attempt + 1, delayMs);
+      try {
+        await resend(queue, envelope, envelope.attempt + 1, delayMs);
+      } catch (sendError) {
+        // Free the lease so Cloudflare's redelivery of this message can run.
+        await jobs.finishJob(envelope.id, owner, null).catch(() => {});
+        throw sendError;
+      }
+      await jobs.finishJob(envelope.id, owner, null, envelope.attempt + 1);
       result = "retry_scheduled";
     } else {
       await recordFailure(queue, envelope, error);
-      await jobs.finishJob(envelope.id, owner, null);
+      // Done, so no stray copy starts the retries over.
+      await jobs.finishJob(envelope.id, owner, DONE_TTL_MS);
       result = "failed";
     }
     await recordJobHeartbeat(queue).catch(() => {});

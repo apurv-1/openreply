@@ -13,7 +13,7 @@ import type {
   PrismaClient,
   TrackedLink,
 } from "@/app/generated/prisma/client";
-import { withLock } from "@/lib/cloudflare/coordinator";
+import { coordinator, withLock } from "@/lib/cloudflare/coordinator";
 import { prisma } from "@/lib/db/client";
 import { generateReportShareSlug } from "@/lib/reports/share";
 import { generateTrackedLinkSlug } from "@/lib/tracking/server";
@@ -25,6 +25,18 @@ import type {
 } from "./schema";
 
 type Db = PrismaClient;
+
+const CREATE_SCOPE = "campaign-create";
+// The publisher retries within minutes. Short, so a marker whose delete
+// failed cannot later switch on a campaign someone paused.
+const UNFINISHED_TTL_MS = 60 * 60 * 1000;
+// createdAt and updatedAt are both stamped by the create; any later update
+// moves updatedAt well past this.
+const UNTOUCHED_MS = 1000;
+
+function unfinishedCreateMarker(automationId: string): string {
+  return `unfinished:${automationId}`;
+}
 
 export type CreateAutomationInput = z.output<typeof createAutomationSchema>;
 
@@ -87,7 +99,8 @@ export async function createInstagramCampaign(
   // failure halfway would leave a live campaign whose DMs have no link. The
   // campaign is created switched off, its links are added, and only then is
   // it switched on. An interrupted create leaves an inactive campaign, which
-  // sends nothing and shows as paused in the dashboard.
+  // sends nothing, shows as paused in the dashboard, and is finished by the
+  // publisher's retry.
   const created = await db.automation.create({
     data: {
       name: input.name,
@@ -132,6 +145,11 @@ export async function createInstagramCampaign(
     },
   });
 
+  // Marks the create as unfinished until the campaign is switched on, so a
+  // publisher retry can finish it (finishInterruptedCreate) without ever
+  // switching on a campaign someone paused.
+  const marker = unfinishedCreateMarker(created.id);
+  if (input.isActive) await coordinator(CREATE_SCOPE).put(marker, "1", UNFINISHED_TTL_MS);
   if (linkCreates.length > 0) {
     await db.trackedLink.createMany({
       data: linkCreates.map((link) => ({ ...link, automationId: created.id })),
@@ -140,6 +158,7 @@ export async function createInstagramCampaign(
   const automation = input.isActive
     ? await db.automation.update({ where: { id: created.id }, data: { isActive: true } })
     : created;
+  if (input.isActive) await coordinator(CREATE_SCOPE).delete(marker).catch(() => {});
   const trackedLinks = await db.trackedLink.findMany({
     where: { automationId: created.id },
     orderBy: { createdAt: "asc" },
@@ -304,17 +323,13 @@ export async function createOrGetPostCampaign(args: {
   });
 }
 
-// How long after its create a campaign that is still switched off counts as
-// a create that was cut off, rather than one paused by hand.
-const INTERRUPTED_CREATE_WINDOW_MS = 30 * 60 * 1000;
-
 /**
- * Completes a campaign whose create was cut off (createInstagramCampaign makes
- * it inactive until its links exist, then switches it on). The publisher
- * retries within minutes, so an inactive campaign younger than
- * INTERRUPTED_CREATE_WINDOW_MS is finished: its link is added if the request
- * has one and none exists, and it is switched on. An older inactive campaign
- * was paused on purpose and is left alone.
+ * Completes a campaign whose create was cut off between its row and the step
+ * that switches it on (createInstagramCampaign). Only a campaign that still
+ * carries the unfinished-create marker, and whose row nobody has updated since
+ * the create, is touched: its link is added if the
+ * request has one and none exists, and it is switched on. A campaign paused
+ * by hand, or created paused, has no marker and is returned as it is.
  */
 async function finishInterruptedCreate(
   existing: Automation,
@@ -322,9 +337,13 @@ async function finishInterruptedCreate(
   body: V1InstagramCampaignInput
 ): Promise<Automation> {
   if (existing.isActive) return existing;
-  if (Date.now() - existing.createdAt.getTime() > INTERRUPTED_CREATE_WINDOW_MS) {
+  // Untouched since its create: pausing a campaign by hand updates the row, so
+  // a paused campaign never passes this, whatever became of the marker.
+  if (existing.updatedAt.getTime() - existing.createdAt.getTime() > UNTOUCHED_MS) {
     return existing;
   }
+  const marker = unfinishedCreateMarker(existing.id);
+  if ((await coordinator(CREATE_SCOPE).get(marker)) === null) return existing;
   if (body.linkUrl) {
     const links = await prisma.trackedLink.count({ where: { automationId: existing.id } });
     if (links === 0) {
@@ -339,7 +358,12 @@ async function finishInterruptedCreate(
       });
     }
   }
-  return prisma.automation.update({ where: { id: existing.id }, data: { isActive: true } });
+  const finished = await prisma.automation.update({
+    where: { id: existing.id },
+    data: { isActive: true },
+  });
+  await coordinator(CREATE_SCOPE).delete(marker).catch(() => {});
+  return finished;
 }
 
 /**

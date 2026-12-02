@@ -983,6 +983,45 @@ describe("sweepYouTubeCampaign", () => {
       delete globals[BUDGET];
     });
 
+    it("holds a comment whose reply check cannot finish in this run, without continuing", async () => {
+      // Enough for a comment, not for a page of its replies as well.
+      left = 23;
+      setCursor("auto_yt_1", "2026-11-22T11:00:00.000Z");
+      pages = [
+        {
+          items: [
+            thread("c2", "2026-11-22T11:30:00Z"),
+            thread("c1", "2026-11-22T11:10:00Z", "hi", { totalReplyCount: 9 }),
+          ],
+        },
+      ];
+      // c1 was tried before, so its full reply list must be read first.
+      mockPrisma.youTubeReplyLog.findUnique.mockImplementation(
+        async ({ where }: { where: { automationId_commentId: { commentId: string } } }) =>
+          where.automationId_commentId.commentId === "c1"
+            ? { id: "log_c1", status: "FAILED", attempts: 1 }
+            : null
+      );
+
+      const result = await sweepYouTubeCampaign("auto_yt_1", "s1", NOW);
+
+      // No ContinueLater: a continuation would start the same check over.
+      expect(result.polled).toBe(true);
+      const replyListCalls = fetchMock.mock.calls.filter(([u]) =>
+        String(u).includes("parentId")
+      );
+      expect(replyListCalls).toHaveLength(0);
+      // c1 is not replied to and holds the cursor; c2 still goes out.
+      expect(inserted.map((i) => i.parentId)).toEqual(["c2"]);
+      expect(cursorOf("auto_yt_1")).toBe("2026-11-22T11:00:00.000Z");
+      const warning = mockPrisma.operationalEvent.create.mock.calls.find(
+        ([arg]) => arg.data.level === "WARNING"
+      );
+      expect(warning?.[0].data.payload.warnings).toContain(
+        "Comment c1 has too many replies to check in one run; held for the next sweep"
+      );
+    });
+
     it("saves the cursor and asks to continue when the budget runs low", async () => {
       pages = [
         {

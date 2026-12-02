@@ -266,10 +266,14 @@ function queueName(name: string): ConsumedQueue | null {
 /**
  * Wait before Cloudflare delivers a message again after the app failed to take
  * it (a deploy, D1 or the Coordinator down or out of its daily quota). It
- * doubles from one minute up to an hour, so with max_retries 30 in
- * wrangler.jsonc a message keeps trying for about a day, the free plan's
+ * doubles from one minute up to an hour. With max_retries 20 in wrangler.jsonc
+ * a message keeps trying for about 15 hours, inside the free plan's 24-hour
  * retention, before it goes to openreply-dead, where it is recorded.
  */
+// A dead message is recorded in D1 on a best-effort basis; past this many
+// tries only the log line above remains.
+const DEAD_LETTER_TRIES = 5;
+
 function redeliveryDelaySeconds(attempts: number): number {
   return Math.min(60 * 2 ** Math.max(0, attempts - 1), 3600);
 }
@@ -329,6 +333,26 @@ export default {
         // Only the app's three queues have this consumer.
         message.ack();
         continue;
+      }
+      if (queue === "dead") {
+        // Logged before anything else, so Workers Logs keeps the ids even when
+        // D1 is the reason the message died.
+        const body = message.body as QueueEnvelope<{ name?: string; data?: Record<string, unknown> }>;
+        console.error(
+          "[Queue dead] Message dropped after its retries:",
+          JSON.stringify({
+            id: body?.id,
+            job: body?.job?.name,
+            attempt: body?.attempt,
+            commentId: body?.job?.data?.commentId,
+            userId: body?.job?.data?.userId,
+            automationId: body?.job?.data?.automationId,
+          })
+        );
+        if (message.attempts > DEAD_LETTER_TRIES) {
+          message.ack();
+          continue;
+        }
       }
       const budget = new Budget();
       await budgets.run(budget, async () => {

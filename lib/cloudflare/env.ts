@@ -41,9 +41,16 @@ export interface CoordinatorStub {
     owner: string,
     leaseMs: number,
     maxStarts: number,
-    startsTtlMs: number
+    startsTtlMs: number,
+    attempt?: number
   ): Promise<"duplicate" | "busy" | "exhausted" | "started">;
-  finishJob(id: string, owner: string, doneTtlMs: number | null): Promise<void>;
+  finishJob(
+    id: string,
+    owner: string,
+    doneTtlMs: number | null,
+    nextAttempt?: number | null,
+    nextTtlMs?: number
+  ): Promise<void>;
   release(lock: string, owner: string): Promise<void>;
 }
 

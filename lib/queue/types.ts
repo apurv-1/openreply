@@ -59,6 +59,8 @@ export interface QueueEnvelope<Job> {
    * off (ContinueLater), so the continuation does not start over.
    */
   cursor?: string;
+  /** How many times this job has continued so far (ContinueLater). */
+  continuations?: number;
 }
 
 export type QueueName = "dm" | "jobs";

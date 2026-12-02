@@ -45,3 +45,17 @@ export async function sendOnce<T>(
 
 export const UNKNOWN_OUTCOME =
   "An earlier attempt's outcome is unknown, so this was not sent again";
+
+/**
+ * Records that a send to this key is happening, whether or not one happened
+ * before. For sends that may repeat on purpose (a reveal on every button
+ * tap), but that a fallback must not repeat.
+ */
+export async function markSending(scope: string, key: string): Promise<void> {
+  await coordinator(`sends:${scope}`).put(key, new Date().toISOString(), MARKER_TTL_MS);
+}
+
+/** Whether markSending or sendOnce has recorded this key. */
+export async function hasMarker(scope: string, key: string): Promise<boolean> {
+  return (await coordinator(`sends:${scope}`).get(key)) !== null;
+}

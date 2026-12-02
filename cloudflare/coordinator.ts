@@ -162,16 +162,22 @@ export class Coordinator extends DurableObject {
    *   which means each run was killed; the lease is taken so the caller can
    *   record that and finish the job;
    * - "started" otherwise, with the lease taken and the start counted.
+   * A copy whose `attempt` is below the retry already scheduled counts as a
+   * duplicate.
    */
   beginJob(
     id: string,
     owner: string,
     leaseMs: number,
     maxStarts: number,
-    startsTtlMs: number
+    startsTtlMs: number,
+    attempt = 1
   ): "duplicate" | "busy" | "exhausted" | "started" {
     const now = Date.now();
     if (this.read(`done:${id}`, now) !== null) return "duplicate";
+    // A copy older than the retry already scheduled is a stray: the scheduled
+    // retry carries the job on, so running this one would fork the chain.
+    if (attempt < (Number(this.read(`next:${id}`, now)) || 0)) return "duplicate";
     const holder = this.read(`lease:${id}`, now);
     if (holder !== null && holder !== owner) return "busy";
     this.write(`lease:${id}`, owner, leaseMs, now);
@@ -183,12 +189,19 @@ export class Coordinator extends DurableObject {
 
   /**
    * Ends a run of job `id` that reached an outcome: clears its unfinished
-   * start count and its lease, and with `doneTtlMs` marks it done so it never
-   * runs again.
+   * start count and its lease, with `doneTtlMs` marks it done so it never runs
+   * again, and with `nextAttempt` records the retry that was scheduled.
    */
-  finishJob(id: string, owner: string, doneTtlMs: number | null): void {
+  finishJob(
+    id: string,
+    owner: string,
+    doneTtlMs: number | null,
+    nextAttempt: number | null = null,
+    nextTtlMs = 24 * 60 * 60 * 1000
+  ): void {
     const now = Date.now();
     if (doneTtlMs !== null) this.write(`done:${id}`, "1", doneTtlMs, now);
+    if (nextAttempt !== null) this.write(`next:${id}`, String(nextAttempt), nextTtlMs, now);
     this.remove(`starts:${id}`);
     if (this.read(`lease:${id}`, now) === owner) this.remove(`lease:${id}`);
   }

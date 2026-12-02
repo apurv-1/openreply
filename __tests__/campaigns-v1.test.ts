@@ -6,6 +6,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { NextRequest } from "next/server";
 import { INTERNAL_HEADER, INTERNAL_TOKEN_SYMBOL } from "../lib/cloudflare/internal";
+import { fakeCoordinator, resetCoordinators } from "./helpers/fake-coordinator";
 
 const { mockPrisma, mockWithLock, store, calls } = vi.hoisted(() => {
   // The campaigns that exist, so a second request sees the first one's row.
@@ -45,7 +46,12 @@ const { mockPrisma, mockWithLock, store, calls } = vi.hoisted(() => {
 });
 
 vi.mock("@/lib/db/client", () => ({ prisma: mockPrisma }));
-vi.mock("@/lib/cloudflare/coordinator", () => ({ withLock: mockWithLock }));
+// withLock records the lock order; the unfinished-create markers live in an
+// in-memory Coordinator.
+vi.mock("@/lib/cloudflare/coordinator", async () => {
+  const { fakeCoordinator } = await import("./helpers/fake-coordinator");
+  return { withLock: mockWithLock, coordinator: fakeCoordinator };
+});
 
 import { GET as getAccount } from "../app/api/v1/accounts/route";
 import { POST as postCampaign } from "../app/api/v1/campaigns/route";
@@ -144,6 +150,7 @@ beforeEach(() => {
   globals[INTERNAL_TOKEN_SYMBOL] = WORKER_TOKEN;
   store.automations = [];
   store.links = [];
+  resetCoordinators();
   calls.length = 0;
 
   mockPrisma.instagramAccount.findUnique.mockImplementation(
@@ -173,7 +180,9 @@ beforeEach(() => {
   );
   mockPrisma.automation.create.mockImplementation(
     async ({ data }: { data: Record<string, unknown> }) => {
-      const row = { id: `auto_${store.automations.length + 1}`, ...data };
+      // Prisma stamps both times on create; later updates move updatedAt.
+      const now = new Date();
+      const row = { id: `auto_${store.automations.length + 1}`, createdAt: now, updatedAt: now, ...data };
       store.automations.push(row);
       return { ...row };
     }
@@ -203,7 +212,7 @@ beforeEach(() => {
   mockPrisma.automation.update.mockImplementation(
     async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
       const row = store.automations.find((a) => a.id === where.id)!;
-      Object.assign(row, data);
+      Object.assign(row, data, { updatedAt: new Date(Date.now() + 60_000) });
       return { ...row };
     }
   );
@@ -530,21 +539,67 @@ describe("POST /api/v1/campaigns", () => {
     });
   });
 
-  const MINUTE = 60_000;
-  function cutOff(minutesAgo: number) {
+  const markers = () => fakeCoordinator("campaign-create");
+  // The unfinished-create marker lives an hour.
+  const HOUR = 60 * 60_000;
+
+  /** A row left switched off by a create that was cut off, or paused by hand. */
+  function pausedRow(opts: { marked: boolean; createdDaysAgo?: number; pausedByHand?: boolean }) {
+    const createdAt = new Date(Date.now() - (opts.createdDaysAgo ?? 0) * 24 * 60 * 60_000);
     store.automations.push({
       id: "auto_1",
       instagramAccountId: account.id,
       postId: "18000000000000001",
       isActive: false,
       replyContext: null,
-      createdAt: new Date(Date.now() - minutesAgo * MINUTE),
+      createdAt,
+      // A cut-off create was never updated; pausing by hand updates the row.
+      updatedAt: opts.pausedByHand ? new Date(createdAt.getTime() + 5 * 60_000) : createdAt,
     });
+    if (opts.marked) void markers().put("unfinished:auto_1", "1", HOUR);
   }
 
-  it("finishes a recent campaign whose create was cut off before its link, on the retry", async () => {
-    // The row exists, switched off, and its link was never written.
-    cutOff(2);
+  it("marks an active create as unfinished until it is switched on", async () => {
+    let markedDuringLinks: string | null = null;
+    mockPrisma.trackedLink.createMany.mockImplementationOnce(async () => {
+      markedDuringLinks = await markers().get("unfinished:auto_1");
+      return { count: 1 };
+    });
+
+    await postCampaign(campaignRequest(validInstagramBody()));
+
+    expect(markedDuringLinks).toBe("1");
+    expect(markers().put).toHaveBeenCalledWith("unfinished:auto_1", "1", HOUR);
+    // Cleared once the campaign is on.
+    expect(await markers().get("unfinished:auto_1")).toBeNull();
+    expect(markers().delete.mock.invocationCallOrder[0]).toBeGreaterThan(
+      mockPrisma.automation.update.mock.invocationCallOrder[0]
+    );
+  });
+
+  it("never marks a campaign created switched off", async () => {
+    const { createInstagramCampaign, v1ToInstagramInput } = await import(
+      "../lib/campaigns/create"
+    );
+    const { v1CampaignSchema } = await import("../lib/campaigns/schema");
+    const body = v1CampaignSchema.parse(validInstagramBody());
+    if (body.platform !== "instagram") throw new Error("expected an Instagram body");
+
+    const automation = await createInstagramCampaign(mockPrisma as never, {
+      workspaceId: "ws_1",
+      instagramAccountId: account.id,
+      input: { ...v1ToInstagramInput(body), isActive: false },
+    });
+
+    expect(automation.isActive).toBe(false);
+    expect(markers().put).not.toHaveBeenCalled();
+    expect(mockPrisma.automation.update).not.toHaveBeenCalled();
+    // Its links are still written.
+    expect(automation.trackedLinks).toHaveLength(1);
+  });
+
+  it("finishes a marked create that was cut off before its link, on the retry", async () => {
+    pausedRow({ marked: true });
 
     const res = await postCampaign(campaignRequest(validInstagramBody()));
 
@@ -560,21 +615,23 @@ describe("POST /api/v1/campaigns", () => {
       }),
     });
     expect(store.automations[0].isActive).toBe(true);
+    expect(await markers().get("unfinished:auto_1")).toBeNull();
   });
 
-  it("switches on a recent cut-off create that already has its link, without a second link", async () => {
-    cutOff(2);
+  it("switches on a marked create that already has its link, without a second link", async () => {
+    pausedRow({ marked: true });
     store.links.push({ id: "link_1", automationId: "auto_1" });
 
     const res = await postCampaign(campaignRequest(validInstagramBody()));
 
     expect(res.status).toBe(200);
     expect(mockPrisma.trackedLink.create).not.toHaveBeenCalled();
+    expect(store.links).toHaveLength(1);
     expect(store.automations[0].isActive).toBe(true);
   });
 
-  it("switches on a recent cut-off create when the request has no link", async () => {
-    cutOff(2);
+  it("switches on a marked create when the request has no link", async () => {
+    pausedRow({ marked: true });
 
     await postCampaign(
       campaignRequest(
@@ -587,17 +644,54 @@ describe("POST /api/v1/campaigns", () => {
     expect(store.automations[0].isActive).toBe(true);
   });
 
-  it("leaves a campaign paused by hand alone once the create window has passed", async () => {
-    cutOff(45);
+  it("leaves an unmarked paused campaign alone, however new it is", async () => {
+    for (const createdDaysAgo of [0, 30]) {
+      store.automations = [];
+      pausedRow({ marked: false, createdDaysAgo });
 
-    const res = await postCampaign(campaignRequest(validInstagramBody()));
+      const res = await postCampaign(campaignRequest(validInstagramBody()));
 
-    expect(res.status).toBe(200);
+      expect(res.status).toBe(200);
+      expect(store.automations[0].isActive).toBe(false);
+    }
+    expect(mockPrisma.trackedLink.count).not.toHaveBeenCalled();
     expect(mockPrisma.trackedLink.create).not.toHaveBeenCalled();
     expect(mockPrisma.automation.update).not.toHaveBeenCalledWith(
       expect.objectContaining({ data: { isActive: true } })
     );
+  });
+
+  // The marker delete is best-effort; a hand-paused row is still left alone,
+  // because pausing it updated the row.
+  it("keeps a campaign paused by hand off when its marker could not be cleared", async () => {
+    markers().delete.mockRejectedValueOnce(new Error("Durable Object reset"));
+    await postCampaign(campaignRequest(validInstagramBody()));
+    // The owner pauses it in the dashboard, which updates the row.
+    store.automations[0].isActive = false;
+    store.automations[0].updatedAt = new Date(Date.now() + 120_000);
+
+    await postCampaign(campaignRequest(validInstagramBody()));
+
     expect(store.automations[0].isActive).toBe(false);
+  });
+
+  it("leaves a paused-by-hand campaign alone even while its marker is still there", async () => {
+    pausedRow({ marked: true, pausedByHand: true });
+
+    await postCampaign(campaignRequest(validInstagramBody()));
+
+    expect(mockPrisma.trackedLink.create).not.toHaveBeenCalled();
+    expect(store.automations[0].isActive).toBe(false);
+  });
+
+  it("leaves an active campaign alone even if a marker is left over", async () => {
+    pausedRow({ marked: true });
+    store.automations[0].isActive = true;
+
+    await postCampaign(campaignRequest(validInstagramBody()));
+
+    expect(markers().get).not.toHaveBeenCalled();
+    expect(mockPrisma.trackedLink.create).not.toHaveBeenCalled();
   });
 
   it("stores the reel's own follow prompt with the follow gate", async () => {
