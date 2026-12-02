@@ -100,7 +100,7 @@ A checkout from before the development file had a project name runs it as `openr
 | `migrate` | Runs `prisma migrate deploy` once per `up`, then exits. `web` and `worker` start only after it succeeds. |
 | `web` | `next start` on port 3000. Published on the Mac at `127.0.0.1:3555` only. Also joins the external `reels` network as `openreply-web`, so other local stacks can call it without leaving the Mac. |
 | `worker` | The DM worker and the YouTube reply poller. |
-| `cron` | Busybox `crond`. Calls the three cron routes on `web` over the internal network (schedule below). |
+| `cron` | Busybox `crond`. Calls the four cron routes on `web` over the internal network (schedule below). |
 | `cloudflared` | The tunnel. It starts only with the `tunnel` profile, so the rest of the stack runs before a tunnel exists. |
 
 `web`, `worker` and `migrate` share one image built from the `Dockerfile`.
@@ -115,6 +115,7 @@ The cron container runs these jobs, in UTC:
 | Route | Schedule | Why |
 | --- | --- | --- |
 | `attach-next-reel` | every 15 minutes | A "next reel" campaign should bind within minutes of the reel going live. The once-a-day limit only existed because of Vercel's free plan. |
+| `pull-campaigns` | every 5 minutes | Fetches campaign requests from the reel publisher and checks in with it. See [Campaigns from the reel publisher](#campaigns-from-the-reel-publisher). |
 | `refresh-tokens` | 05:00 daily | Same time as `vercel.json`. |
 | `snapshot-followers` | 07:00 daily | Same time as `vercel.json`. |
 
@@ -138,7 +139,8 @@ Add these to `.env` next to the variables in the [table below](#environment-vari
 | `POSTGRES_PASSWORD` | postgres, and the database URL compose builds for the app | `openssl rand -hex 24`. Hex needs no URL encoding. |
 | `REDIS_PASSWORD` | redis, and the Redis URL compose builds for the app | `openssl rand -hex 24` |
 | `CRON_SECRET` | web, cron | `openssl rand -hex 32`. Required, at least 32 characters, with no fallback. |
-| `OPENREPLY_API_KEY` | web (`/api/v1`) | `openssl rand -hex 32`. At least 32 characters. The reel publisher sends the same value. |
+| `OPENREPLY_API_KEY` | web (`/api/v1`, `pull-campaigns`) | `openssl rand -hex 32`. At least 32 characters. It must equal the reel publisher's `OPENREPLY_API_KEY` secret, because openreply sends it as the bearer when it pulls from the publisher. |
+| `PUBLISHER_URL` | web (`pull-campaigns`) | Optional. Where the reel publisher runs. Defaults to `https://openreply.clipkit.cloud/publish`. |
 | `COMPOSE_PROFILES` | compose | Leave it unset until the tunnel exists. Then set it to `tunnel`, so `cloudflared` starts. |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | web, worker | Optional, for YouTube reply campaigns. See [YouTube reply campaigns](#youtube-reply-campaigns). |
 | `GOOGLE_REDIRECT_URI` | web | `http://127.0.0.1:3555/api/youtube/callback` on the Mac. |
@@ -158,7 +160,7 @@ Keep `DATABASE_URL` and `REDIS_URL` pointing at localhost for `npm run dev`.
 
 ### Before the tunnel exists
 
-On the Mac alone, the dashboard, YouTube reply campaigns and the reel publisher's `/api/v1` calls all work.
+On the Mac alone, the dashboard and YouTube reply campaigns work, and openreply still pulls campaign requests from the reel publisher, because the Mac makes that call outward.
 Instagram works only in part, for two reasons:
 
 - Meta cannot reach the Mac, so comment webhooks do not arrive, and Instagram campaigns act on nothing until the tunnel is up.
@@ -336,11 +338,33 @@ Optional, for written public replies (see "Written replies" below):
 | `ADAPTION_API_KEY` | none | Adaption API key. Without it, campaigns with a reply context post no public replies. |
 | `ADAPTION_MODEL` | `glm-5.2` | The Adaption model that writes the replies. |
 
+## Campaigns from the reel publisher
+
+The reel publisher runs on Cloudflare, and it creates one reply campaign for every reel it posts.
+The Mac can be off for long stretches, so posting never waits for openreply.
+The publisher cannot call openreply's `/api/v1` API either, because that API refuses every request that comes through the tunnel.
+Instead, the publisher keeps the campaign requests it would have sent in an outbox, and openreply pulls them.
+
+Every 5 minutes, the `pull-campaigns` cron route does three things in order.
+First, it fetches the outbox with `GET <PUBLISHER_URL>/openreply/outbox`.
+Second, it applies each request one at a time, through the same code as `POST /api/v1/campaigns`.
+Third, it sends the results back with `POST <PUBLISHER_URL>/openreply/outbox`, together with every Instagram account and YouTube channel openreply has and whether each one is connected.
+
+That POST is also a check-in, so openreply sends it even when the outbox is empty.
+The publisher uses the latest check-in to decide whether an account is connected.
+When the Mac has not checked in for 30 minutes, the publisher still posts, and the campaign is created once the Mac is back.
+Applying a request twice is safe, because a campaign is created once per account and post and then only updated.
+
+Both calls send `OPENREPLY_API_KEY` as the bearer token, so it must equal the publisher's secret of the same name.
+That key only lets the Mac exchange campaign requests with the publisher, and the publisher accepts no other key on those two routes.
+`PUBLISHER_URL` is optional and defaults to `https://openreply.clipkit.cloud/publish`.
+When the publisher cannot be reached, the cron log shows the run as failed, and one warning per hour appears in the operational events.
+
 ## YouTube reply campaigns
 
 YouTube has no DMs and no comment webhooks.
 A YouTube campaign therefore replies publicly to matching comments on one video, and the worker finds new comments by polling.
-YouTube campaigns are created by the reel publisher through `POST /api/v1/campaigns`.
+YouTube campaigns are created by the reel publisher, through the requests openreply pulls from it (see [Campaigns from the reel publisher](#campaigns-from-the-reel-publisher)).
 The dashboard shows them, pauses them and deletes them, but it does not create or edit them.
 
 ### Google client

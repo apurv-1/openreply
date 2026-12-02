@@ -30,6 +30,7 @@ vi.mock("@/lib/db/client", () => ({ prisma: mockPrisma }));
 
 import { GET as getAccount } from "../app/api/v1/accounts/route";
 import { POST as postCampaign } from "../app/api/v1/campaigns/route";
+import { applyV1CampaignRequest } from "../lib/campaigns/v1";
 
 const API_KEY = "k".repeat(40);
 
@@ -622,5 +623,33 @@ describe("POST /api/v1/campaigns", () => {
     res = await postCampaign(campaignRequest(validYouTubeBody()));
     expect(res.status).toBe(404);
     expect(mockTx.automation.create).not.toHaveBeenCalled();
+  });
+});
+
+describe("applyV1CampaignRequest", () => {
+  // The publisher puller calls this directly, so it must answer exactly like the route.
+  async function viaRoute(body: unknown) {
+    const res = await postCampaign(campaignRequest(body));
+    return { status: res.status, data: await res.json() };
+  }
+
+  it("answers like the route for create, get, invalid input and unknown accounts", async () => {
+    const cases: unknown[] = [
+      validInstagramBody(),
+      validInstagramBody(),
+      validYouTubeBody(),
+      validInstagramBody({ linkLabel: undefined }),
+      validInstagramBody({ externalAccountId: "999" }),
+      validYouTubeBody({ externalAccountId: "UCnone" }),
+    ];
+    const direct = [];
+    for (const body of cases) direct.push(await applyV1CampaignRequest(body));
+
+    store.automations = [];
+    const routed = [];
+    for (const body of cases) routed.push(await viaRoute(body));
+
+    expect(direct).toEqual(routed);
+    expect(direct.map((r) => r.status)).toEqual([201, 200, 201, 400, 404, 404]);
   });
 });
