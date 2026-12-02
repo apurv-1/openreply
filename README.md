@@ -43,20 +43,23 @@ OpenReply is built around Meta's official Instagram private replies. It does not
 1. Someone comments on your Instagram post or reel.
 2. Meta sends a webhook to your OpenReply instance.
 3. OpenReply checks the comment against your active campaigns.
-4. On a keyword match, it queues a job.
-5. A background worker sends the private reply, and the public reply if you enabled one.
+4. On a keyword match, it puts a job on a queue.
+5. The queue consumer sends the private reply, and the public reply if you enabled one.
 
-The web app receives the webhook and serves the dashboard. A separate worker process does the sending, because the send has to survive rate limits and retries. Both talk to the same Postgres and Redis.
+Everything runs in one Cloudflare Worker.
+The Worker serves the dashboard, receives the webhook, consumes the queues and runs a cron tick every 15 minutes.
+Data lives in a D1 database.
+The send runs from a queue rather than inside the webhook request, because it has to survive rate limits and retries.
+[docs/cloudflare.md](docs/cloudflare.md) explains what runs where.
 
 ## Quick start
 
-You need a few free accounts before anything works: a Meta developer app, a Resend account for login emails, and somewhere to host (Vercel for the web app, Railway for the worker plus Postgres and Redis). The Instagram account you connect has to be a Business or Creator account, not a personal one.
+You need a few free accounts before anything works: a Meta developer app, a Resend account for login emails, and a Cloudflare account with a domain on it.
+The Instagram account you connect has to be a Business or Creator account, not a personal one.
 
-The honest version: the code deploys in minutes, but the Meta app setup is the part that takes real time. Read [docs/setup.md](docs/setup.md) before you start. It is the single setup guide, covering hosting, your domain, the environment, and every Meta wrong turn so you do not have to find them yourself.
-
-### Deploy the web app
-
-[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https://github.com/diwenne/openreply)
+The code deploys in minutes, but the Meta app setup is the part that takes real time.
+Read [docs/setup.md](docs/setup.md) before you start.
+It is the single setup guide, covering the Cloudflare deploy, secrets, and every Meta wrong turn so you do not have to find them yourself.
 
 ### Run it locally
 
@@ -64,16 +67,15 @@ The honest version: the code deploys in minutes, but the Meta app setup is the p
 git clone https://github.com/diwenne/openreply.git
 cd openreply
 npm install
-cp .env.example .env      # then fill in the values, see docs/setup.md
-docker compose up -d      # starts Postgres and Redis for development
-npm run db:migrate
-npm run dev               # web app on http://localhost:3000
-npm run worker            # in a second terminal, this sends the DMs
+npm run db:generate
+npm run db:migrate:local  # applies migrations/ to a local D1 database
+npm run cf:preview        # builds the Worker and runs it with wrangler dev
 ```
 
-Two processes, always. `npm run dev` serves the app and receives webhooks. `npm run worker` is what actually sends the messages. If comments come in and no DM ever arrives, the worker is the first thing to check.
+Secrets for local runs go in `.dev.vars`, using the names in `.env.example`.
+Do not create a `.env` file: `npm run cf:build` refuses to build while one exists, because OpenNext would bundle it into the Worker.
 
-Full environment variables and the production layout are in [docs/setup.md](docs/setup.md). To run the whole stack on one always-on Mac behind a Cloudflare tunnel, see [Run it on a Mac](docs/setup.md#run-it-on-a-mac).
+Production secrets, the deploy commands and the Meta app are in [docs/setup.md](docs/setup.md).
 
 ## Set it up with your AI assistant
 
@@ -81,14 +83,14 @@ If you use Claude Code, Cursor, or a similar tool, the Meta setup is a lot faste
 
 ## Tech stack
 
-- Next.js 16 and React 19 for the web app and API routes
-- Prisma 7 with PostgreSQL
-- BullMQ on Redis for the send queue and the worker
+- Next.js 16 and React 19, built for Cloudflare Workers with OpenNext
+- Prisma 7 on Cloudflare D1, through Prisma's D1 adapter
+- Cloudflare Queues for the DM and scheduled jobs, and a Durable Object for counters and locks
 - Auth.js (NextAuth) with email magic links through Resend
 - Tailwind CSS for the interface
 - The official Instagram API with Instagram Login
 
-For the complete stack — application libraries, the two runtime processes, and the free services this runs on (Vercel, Neon, Redis Cloud, an Oracle Cloud always-free VM for the worker, Resend, Meta) — see [docs/stack.md](docs/stack.md).
+The full list of libraries and Cloudflare pieces is in [docs/stack.md](docs/stack.md).
 
 ## Contributing
 

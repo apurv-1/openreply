@@ -112,12 +112,20 @@ vi.mock("@/lib/campaigns/reply-rotation", () => ({
 
 vi.mock("@/lib/replies/writer", () => ({ writeReply: mockWriteReply }));
 
+// The send markers (lib/queue/send-once.ts) live in an in-memory Coordinator.
+vi.mock("@/lib/cloudflare/env", async () =>
+  (await import("./helpers/fake-coordinator")).fakeEnvModule()
+);
+
 vi.mock("@/lib/queue/client", () => ({
   enqueueDm: mockEnqueueDm,
 }));
 
 import { processDmJob, recordDmJobFailure } from "../lib/queue/dm-worker";
 import { ContinueLater } from "../lib/cloudflare/budget";
+import { fakeCoordinator, resetCoordinators } from "./helpers/fake-coordinator";
+import { UNKNOWN_OUTCOME } from "../lib/queue/send-once";
+import { MetaApiError } from "@/lib/meta/client";
 import {
   DEFAULT_FOLLOW_BUTTON,
   DEFAULT_FOLLOW_PROMPT,
@@ -209,6 +217,7 @@ function createMockPostbackJob(
 
 beforeEach(() => {
   vi.clearAllMocks();
+  resetCoordinators();
 
   mockPrisma.automation.findMany.mockResolvedValue([mockAutomation]);
   mockPrisma.automation.findFirst.mockResolvedValue(null);
@@ -1212,5 +1221,227 @@ describe("recordDmJobFailure", () => {
       )
     ).resolves.toBeUndefined();
     error.mockRestore();
+  });
+});
+
+describe("DM Worker - sends that must not repeat", () => {
+  const replyAutomation = {
+    ...mockAutomation,
+    publicReplyEnabled: true,
+    publicReplyMessages: ["Sent, {username}!"],
+  };
+  const dmLogWhere = {
+    automationId_commentId: { automationId: "auto_789", commentId: "comment_555" },
+  };
+  const markers = () => fakeCoordinator("sends:ig_456");
+
+  it("marks the public reply before sending it", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([replyAutomation]);
+
+    await getProcessor()(createMockJob());
+
+    expect(await markers().get("public-reply:auto_789:comment_555")).not.toBeNull();
+    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith({
+      where: dmLogWhere,
+      data: { publicReplySentAt: expect.any(Date), publicReplyError: null },
+    });
+  });
+
+  it("does not post the public reply again after a run that may have posted it", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([replyAutomation]);
+    // An earlier run wrote the marker and was killed before its log update.
+    await markers().put("public-reply:auto_789:comment_555", "earlier", 60_000);
+
+    await getProcessor()(createMockJob());
+
+    expect(mockSendCommentReply).not.toHaveBeenCalled();
+    // Recorded as sent, with the reason, so it is never posted twice.
+    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith({
+      where: dmLogWhere,
+      data: { publicReplySentAt: expect.any(Date), publicReplyError: UNKNOWN_OUTCOME },
+    });
+    // The DM still goes out.
+    expect(mockSendPrivateReply).toHaveBeenCalled();
+  });
+
+  it("lets a retry post the public reply after Instagram refused it", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([replyAutomation]);
+    mockSendCommentReply.mockRejectedValueOnce(
+      new MetaApiError(100, undefined, undefined, "Invalid parameter")
+    );
+
+    await getProcessor()(createMockJob());
+    expect(await markers().get("public-reply:auto_789:comment_555")).toBeNull();
+
+    mockPrisma.dmLog.findUnique.mockResolvedValue({
+      status: "SENT",
+      publicReplySentAt: null,
+      publicReplyText: "Sent, {username}!",
+    });
+    await getProcessor()(createMockJob());
+
+    expect(mockSendCommentReply).toHaveBeenCalledTimes(2);
+    expect(mockPrisma.dmLog.update).toHaveBeenLastCalledWith({
+      where: dmLogWhere,
+      data: { publicReplySentAt: expect.any(Date), publicReplyError: null },
+    });
+  });
+
+  it("does not write a second public reply after a run that may have posted it", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([
+      { ...replyAutomation, replyContext: "Some context." },
+    ]);
+    mockMatchKeywords.mockReturnValue({ matched: false, matchedKeyword: null });
+    mockWriteReply.mockResolvedValue({ action: "reply", text: "Written." });
+    await markers().put("written-reply:auto_789:comment_555", "earlier", 60_000);
+
+    await getProcessor()(createMockJob());
+
+    expect(mockSendCommentReply).not.toHaveBeenCalled();
+    expect(mockPrisma.instagramReplyLog.update).toHaveBeenLastCalledWith({
+      where: dmLogWhere,
+      data: { status: "FAILED", attempts: 1, error: UNKNOWN_OUTCOME },
+    });
+  });
+
+  it("does not send the reveal again after a run that may have sent it", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([]);
+    mockPrisma.automation.findFirst.mockResolvedValue({ ...mockAutomation, trackedLinks: [] });
+    await markers().put("reveal:postback_job_001", "earlier", 60_000);
+
+    await getProcessor()(createMockPostbackJob());
+
+    expect(mockSendDirectMessage).not.toHaveBeenCalled();
+    expect(mockSendDirectMessageWithLinkButton).not.toHaveBeenCalled();
+    // Recorded as SENT, so a read fallback does not send it either.
+    expect(mockPrisma.dmLog.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        create: expect.objectContaining({ status: "SENT", errorMessage: UNKNOWN_OUTCOME }),
+        update: expect.objectContaining({ status: "SENT", errorMessage: UNKNOWN_OUTCOME }),
+      })
+    );
+  });
+
+  it("marks the reveal and its follow-up by the tap's job id", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([]);
+    mockPrisma.automation.findFirst.mockResolvedValue({
+      ...mockAutomation,
+      trackedLinks: [],
+      followUpEnabled: true,
+      followUpMessage: "Thanks for following!",
+    });
+
+    await getProcessor()(createMockPostbackJob());
+
+    expect(mockSendDirectMessage).toHaveBeenCalledTimes(2);
+    expect(await markers().get("reveal:postback_job_001")).not.toBeNull();
+    expect(await markers().get("follow-up:postback_job_001")).not.toBeNull();
+    expect(mockPrisma.dmLog.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        update: expect.objectContaining({ status: "SENT", errorMessage: null }),
+      })
+    );
+
+    // A second run of the same job sends neither.
+    await getProcessor()(createMockPostbackJob());
+    expect(mockSendDirectMessage).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("DM Worker - budget checks before each send", () => {
+  const BUDGET = Symbol.for("openreply.subrequest-budget");
+  const globals = globalThis as Record<symbol, unknown>;
+
+  function stubBudget(remaining: number) {
+    globals[BUDGET] = () => ({ limit: 50, used: 50 - remaining, remaining: () => remaining });
+  }
+
+  afterEach(() => {
+    delete globals[BUDGET];
+  });
+
+  it("stops before taking a usage slot for the DM, so nothing needs undoing", async () => {
+    stubBudget(9);
+
+    await expect(getProcessor()(createMockJob())).rejects.toBeInstanceOf(ContinueLater);
+
+    expect(mockReserveWorkspaceDMSend).not.toHaveBeenCalled();
+    expect(mockReleaseWorkspaceDMReservation).not.toHaveBeenCalled();
+    expect(mockReserveDMSlot).not.toHaveBeenCalled();
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+  });
+
+  it("sends the DM with exactly enough budget left", async () => {
+    stubBudget(10);
+    await getProcessor()(createMockJob());
+    expect(mockSendPrivateReply).toHaveBeenCalled();
+  });
+
+  it("stops before the public reply, without choosing a text", async () => {
+    stubBudget(15);
+    mockPrisma.automation.findMany.mockResolvedValue([
+      { ...mockAutomation, publicReplyEnabled: true, publicReplyMessages: ["Sent."] },
+    ]);
+
+    await expect(getProcessor()(createMockJob())).rejects.toBeInstanceOf(ContinueLater);
+
+    expect(mockReserveInstagramPublicReply).not.toHaveBeenCalled();
+    expect(mockSendCommentReply).not.toHaveBeenCalled();
+    expect(mockReserveWorkspaceDMSend).not.toHaveBeenCalled();
+  });
+
+  it("passes ContinueLater and LockUnavailableError from the public reply up to the runner", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([
+      { ...mockAutomation, publicReplyEnabled: true, publicReplyMessages: ["Sent."] },
+    ]);
+    const { LockUnavailableError } = await import("../lib/cloudflare/coordinator");
+
+    for (const error of [new ContinueLater("lock polling"), new LockUnavailableError("choose")]) {
+      mockReserveInstagramPublicReply.mockRejectedValueOnce(error);
+      await expect(getProcessor()(createMockJob())).rejects.toBe(error);
+    }
+    // Neither is recorded as a failed public reply, and no DM went out.
+    expect(mockPrisma.dmLog.update).not.toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ publicReplyError: expect.anything() }),
+      })
+    );
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+  });
+
+  it("stops before a written reply", async () => {
+    stubBudget(3);
+    mockPrisma.automation.findMany.mockResolvedValue([
+      {
+        ...mockAutomation,
+        publicReplyEnabled: true,
+        publicReplyMessages: ["Sent."],
+        replyContext: "Context.",
+      },
+    ]);
+    mockMatchKeywords.mockReturnValue({ matched: false, matchedKeyword: null });
+    mockWriteReply.mockResolvedValue({ action: "reply", text: "Written." });
+
+    await expect(getProcessor()(createMockJob())).rejects.toBeInstanceOf(ContinueLater);
+
+    // The text was written and stored; only the send waits.
+    expect(mockWriteReply).toHaveBeenCalled();
+    expect(mockSendCommentReply).not.toHaveBeenCalled();
+    // Not recorded as a failure; the continuation sends the stored text.
+    expect(mockPrisma.instagramReplyLog.update).not.toHaveBeenCalledWith(
+      expect.objectContaining({ data: expect.objectContaining({ status: "FAILED" }) })
+    );
+  });
+
+  it("stops before taking a usage slot for a reveal", async () => {
+    stubBudget(11);
+    mockPrisma.automation.findMany.mockResolvedValue([]);
+    mockPrisma.automation.findFirst.mockResolvedValue({ ...mockAutomation, trackedLinks: [] });
+
+    await expect(getProcessor()(createMockPostbackJob())).rejects.toBeInstanceOf(ContinueLater);
+
+    expect(mockReserveWorkspaceDMSend).not.toHaveBeenCalled();
+    expect(mockSendDirectMessage).not.toHaveBeenCalled();
+    expect(await fakeCoordinator("sends:ig_456").get("reveal:postback_job_001")).toBeNull();
   });
 });

@@ -7,6 +7,7 @@
 import { prisma } from "@/lib/db/client";
 import { cloudflareEnv } from "@/lib/cloudflare/env";
 import type { ScheduledJob } from "@/lib/queue/types";
+import { outboundEnabled } from "@/lib/cloudflare/outbound";
 import { dueYouTubeCampaigns, sweepYouTubeCampaign } from "@/lib/youtube/poller";
 import { attachNextReel } from "./attach-next-reel";
 import { refreshTokens } from "./refresh-tokens";
@@ -37,17 +38,31 @@ async function planYouTubeSweep(sweepId: string): Promise<{ due: number }> {
   return { due: due.length };
 }
 
-export async function runScheduledJob(id: string, job: ScheduledJob): Promise<void> {
+/** `cursor` is set on a continuation: the last item the previous run finished. */
+export async function runScheduledJob(
+  id: string,
+  job: ScheduledJob,
+  cursor?: string
+): Promise<void> {
+  // Before the cutover a YouTube sweep would record dry-run replies as sent
+  // and move cursors past real comments in the copied data. The cron tick
+  // already leaves the sweep out (cloudflare/schedule.ts); this also covers
+  // jobs queued before OUTBOUND_ENABLED changed.
+  if ((job.name === "youtube-sweep" || job.name === "youtube-campaign") && !outboundEnabled()) {
+    console.log(`[Jobs] ${id}: skipped, outbound writes are off`);
+    return;
+  }
+
   let summary: unknown;
   switch (job.name) {
     case "attach-next-reel":
-      summary = await attachNextReel();
+      summary = await attachNextReel(cursor);
       break;
     case "refresh-tokens":
-      summary = await refreshTokens();
+      summary = await refreshTokens(cursor);
       break;
     case "snapshot-followers":
-      summary = await snapshotFollowers();
+      summary = await snapshotFollowers(cursor);
       break;
     case "youtube-sweep":
       // The sweep's id is the planning job's id, which names the tick.

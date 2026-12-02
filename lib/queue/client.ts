@@ -29,6 +29,8 @@ export interface EnqueueOptions {
   delayMs?: number;
   /** Failed tries so far plus one. New jobs start at 1. */
   attempt?: number;
+  /** Where a continued job resumes (ContinueLater). */
+  cursor?: string;
 }
 
 export async function enqueueDm(job: DmQueueJob, options: EnqueueOptions): Promise<void> {
@@ -36,6 +38,7 @@ export async function enqueueDm(job: DmQueueJob, options: EnqueueOptions): Promi
     id: options.id,
     attempt: options.attempt ?? 1,
     job,
+    ...(options.cursor !== undefined ? { cursor: options.cursor } : {}),
   };
   await cloudflareEnv().DM_QUEUE.send(body, {
     delaySeconds: delaySeconds(options.delayMs),
@@ -66,6 +69,7 @@ export async function enqueueScheduled(
     id: options.id,
     attempt: options.attempt ?? 1,
     job,
+    ...(options.cursor !== undefined ? { cursor: options.cursor } : {}),
   };
   await cloudflareEnv().JOBS_QUEUE.send(body, {
     delaySeconds: delaySeconds(options.delayMs),

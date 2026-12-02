@@ -4,7 +4,7 @@ Thanks for wanting to help. OpenReply is public so the comment-to-DM engine is s
 
 ## Ways to help
 
-- Fix a bug. The DM worker and the webhook parser are the parts that matter most.
+- Fix a bug. The DM job (`lib/queue/dm-worker.ts`) and the webhook parser are the parts that matter most.
 - Improve the docs. If you hit a Meta setup quirk that is not written down, adding it to `docs/setup.md` is as valuable as a code fix. That guide is where people lose the most time.
 - Add campaign templates in `lib/templates/`.
 - Add tests. The suite runs with `npm test`.
@@ -13,18 +13,14 @@ Thanks for wanting to help. OpenReply is public so the comment-to-DM engine is s
 
 ```bash
 npm install
-docker compose up -d      # Postgres and Redis for development, on 127.0.0.1
-cp .env.example .env      # fill in the values, see docs/setup.md
 npm run db:generate
-npm run db:migrate
-npm run dev
+npm run db:migrate:local  # applies migrations/ to a local D1 database
+npm run cf:preview        # builds the Worker and runs it with wrangler dev
 ```
 
-Run the worker in a second terminal, since it is what sends the DMs:
-
-```bash
-npm run worker
-```
+Put local secrets in `.dev.vars`, using the names in `.env.example`.
+Do not create a `.env` file, because `npm run cf:build` refuses to build while one exists.
+[docs/cloudflare.md](docs/cloudflare.md) explains the Worker, the queues and the cron tick.
 
 ## Before you open a pull request
 
@@ -34,7 +30,7 @@ Branch from `main`, keep the change focused on one thing, and make sure these pa
 npm run typecheck
 npm run lint
 npm test
-npm run build
+npm run cf:build
 ```
 
 If a check cannot run in your environment, say why in the pull request body. A small, clear pull request is easier to merge than a large one that touches many things at once.
@@ -49,7 +45,8 @@ A template contribution should include a name, the target niche, a suggested pos
 
 ## Reporting bugs
 
-Open an issue with what you did, what you expected, and what happened. For anything involving a webhook or a failed send, the Postgres tables describe it best: `WebhookEvent` for delivery, `DmLog` for send status, `OperationalEvent` for worker errors.
+Open an issue with what you did, what you expected, and what happened.
+For anything involving a webhook or a failed send, the D1 tables describe it best: `WebhookEvent` for delivery, `DmLog` for send status, `OperationalEvent` for job errors.
 
 ## Security
 

@@ -1,10 +1,10 @@
 /**
  * Google OAuth for YouTube channels.
  *
- * openreply uses the same Google "Desktop app" client as the reel publisher.
- * A Desktop client only accepts loopback redirects, so GOOGLE_REDIRECT_URI is
- * http://127.0.0.1:<port>/api/youtube/callback on the machine that runs
- * openreply. A Web client on a public URL later needs only a new value there.
+ * On Cloudflare, connecting a channel needs a Google "Web application" client
+ * whose redirect URI is https://<host>/api/youtube/callback, set as
+ * GOOGLE_REDIRECT_URI. A channel connected earlier through the Mac's "Desktop
+ * app" client keeps working: its refresh token is used from anywhere.
  *
  * The flow uses PKCE (S256): the code Google returns is useless without the
  * verifier, which never leaves the server.

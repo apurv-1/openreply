@@ -83,7 +83,12 @@ export async function createInstagramCampaign(
     .map((m) => m.trim())
     .filter(Boolean);
 
-  return db.automation.create({
+  // D1 runs a nested create as separate statements with no rollback, so a
+  // failure halfway would leave a live campaign whose DMs have no link. The
+  // campaign is created switched off, its links are added, and only then is
+  // it switched on. An interrupted create leaves an inactive campaign, which
+  // sends nothing and shows as paused in the dashboard.
+  const created = await db.automation.create({
     data: {
       name: input.name,
       goal: input.goal,
@@ -118,19 +123,28 @@ export async function createInstagramCampaign(
         ? publicReplyList[0] ?? input.publicReplyMessage ?? null
         : null,
       replyContext: input.replyContext ?? null,
-      isActive: input.isActive,
+      // Off until its links exist; switched on below. See the note above.
+      isActive: false,
       wholeWordMatch: input.wholeWordMatch,
       workspaceId,
       instagramAccountId,
       reportShareSlug: generateReportShareSlug(),
-      ...(linkCreates.length > 0
-        ? { trackedLinks: { create: linkCreates } }
-        : {}),
-    },
-    include: {
-      trackedLinks: true,
     },
   });
+
+  if (linkCreates.length > 0) {
+    await db.trackedLink.createMany({
+      data: linkCreates.map((link) => ({ ...link, automationId: created.id })),
+    });
+  }
+  const automation = input.isActive
+    ? await db.automation.update({ where: { id: created.id }, data: { isActive: true } })
+    : created;
+  const trackedLinks = await db.trackedLink.findMany({
+    where: { automationId: created.id },
+    orderBy: { createdAt: "asc" },
+  });
+  return { ...automation, trackedLinks };
 }
 
 /**
@@ -274,7 +288,11 @@ export async function createOrGetPostCampaign(args: {
     });
 
     const automation = existing
-      ? await syncReplyContext(prisma, existing, body.replyContext)
+      ? await syncReplyContext(
+          prisma,
+          await finishInterruptedCreate(existing, workspaceId, body),
+          body.replyContext
+        )
       : await createInstagramCampaign(prisma, {
         workspaceId,
         instagramAccountId: accountDbId,
@@ -284,6 +302,44 @@ export async function createOrGetPostCampaign(args: {
     const warnings = await overlapWarnings(prisma, accountDbId, automation.id);
     return { automation, created: !existing, warnings };
   });
+}
+
+// How long after its create a campaign that is still switched off counts as
+// a create that was cut off, rather than one paused by hand.
+const INTERRUPTED_CREATE_WINDOW_MS = 30 * 60 * 1000;
+
+/**
+ * Completes a campaign whose create was cut off (createInstagramCampaign makes
+ * it inactive until its links exist, then switches it on). The publisher
+ * retries within minutes, so an inactive campaign younger than
+ * INTERRUPTED_CREATE_WINDOW_MS is finished: its link is added if the request
+ * has one and none exists, and it is switched on. An older inactive campaign
+ * was paused on purpose and is left alone.
+ */
+async function finishInterruptedCreate(
+  existing: Automation,
+  workspaceId: string,
+  body: V1InstagramCampaignInput
+): Promise<Automation> {
+  if (existing.isActive) return existing;
+  if (Date.now() - existing.createdAt.getTime() > INTERRUPTED_CREATE_WINDOW_MS) {
+    return existing;
+  }
+  if (body.linkUrl) {
+    const links = await prisma.trackedLink.count({ where: { automationId: existing.id } });
+    if (links === 0) {
+      await prisma.trackedLink.create({
+        data: {
+          workspaceId,
+          automationId: existing.id,
+          slug: generateTrackedLinkSlug(),
+          label: "Primary campaign link",
+          destinationUrl: body.linkUrl,
+        },
+      });
+    }
+  }
+  return prisma.automation.update({ where: { id: existing.id }, data: { isActive: true } });
 }
 
 /**

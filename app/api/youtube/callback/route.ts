@@ -1,10 +1,9 @@
 /**
  * GET /api/youtube/callback
  *
- * Google returns here after the owner approves access. The request arrives on
- * the loopback address in GOOGLE_REDIRECT_URI, while the session cookie
- * belongs to the public hostname, so this route cannot read a session. It is
- * still safe for three reasons:
+ * Google returns here after the owner approves access. The route does not rely
+ * on the session (on the Mac the redirect was a loopback address that the
+ * session cookie did not reach). It is safe for three reasons:
  *   - the state is signed with NEXTAUTH_SECRET and is only issued to a
  *     signed-in admin of that workspace (app/api/youtube/connect),
  *   - the state expires after 10 minutes, and its verifier is deleted on first

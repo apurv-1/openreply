@@ -9,7 +9,7 @@ import {
   verifyWebhookSignature,
 } from "@/lib/meta/webhook";
 import { Prisma } from "@/app/generated/prisma/client";
-import { firstInWindow } from "@/lib/ops/first-in-window";
+import { firstAtEdge } from "@/lib/cloudflare/edge-once";
 
 const OPENING_DM_READ_FALLBACK_DELAY_MS = 5 * 60 * 1000;
 const SIGNATURE_FAILURE_LOG_WINDOW_SECONDS = 10 * 60;
@@ -39,9 +39,11 @@ export async function POST(request: NextRequest) {
     // silent 401. This is the common symptom of FACEBOOK_APP_SECRET being
     // set to the wrong app's secret for the webhook's signing key.
     // Anyone on the internet can POST here unsigned, so only the first failure
-    // in each window is written, which caps the table at 144 rows a day.
+    // in each window is written, which caps the table near 144 rows a day. The
+    // check uses the edge cache, not the Coordinator, so a flood of unsigned
+    // POSTs cannot spend the Durable Object requests the DM jobs need.
     if (
-      await firstInWindow(
+      await firstAtEdge(
         "ops:webhook-signature-failed",
         SIGNATURE_FAILURE_LOG_WINDOW_SECONDS
       )
@@ -158,33 +160,40 @@ export async function POST(request: NextRequest) {
       payload as Parameters<typeof parseReadEvents>[0]
     );
 
-    for (const event of readEvents) {
-      const openingLogs = await prisma.dmLog.findMany({
-        where: {
-          commenterId: event.userId,
-          status: "SENT",
-          automation: {
-            isActive: true,
-            openingDmEnabled: true,
-            instagramAccount: {
-              instagramId: event.instagramAccountId,
+    // One query for every read event in the delivery: a query per event could
+    // run a busy delivery past the invocation's subrequest limit.
+    const readers = [...new Set(readEvents.map((event) => event.userId))];
+    const openingLogs =
+      readers.length === 0
+        ? []
+        : await prisma.dmLog.findMany({
+            where: {
+              commenterId: { in: readers },
+              status: "SENT",
+              automation: {
+                isActive: true,
+                openingDmEnabled: true,
+                instagramAccount: {
+                  instagramId: { in: [...new Set(readEvents.map((e) => e.instagramAccountId))] },
+                },
+              },
             },
-          },
-        },
-        select: {
-          automation: {
             select: {
-              id: true,
+              commenterId: true,
+              automation: {
+                select: { id: true, instagramAccount: { select: { instagramId: true } } },
+              },
             },
-          },
-        },
-      });
+          });
 
-      const scheduledAutomationIds = new Set<string>();
+    const scheduled = new Set<string>();
+    for (const event of readEvents) {
       for (const log of openingLogs) {
-        const automation = log.automation;
-        if (scheduledAutomationIds.has(automation.id)) continue;
-        scheduledAutomationIds.add(automation.id);
+        if (log.commenterId !== event.userId) continue;
+        if (log.automation.instagramAccount?.instagramId !== event.instagramAccountId) continue;
+        const id = `read_fallback_${event.instagramAccountId}_${event.userId}_${log.automation.id}`;
+        if (scheduled.has(id)) continue;
+        scheduled.add(id);
 
         jobs.push({
           job: {
@@ -192,14 +201,11 @@ export async function POST(request: NextRequest) {
             data: {
               instagramAccountId: event.instagramAccountId,
               userId: event.userId,
-              payload: `reveal:${automation.id}`,
+              payload: `reveal:${log.automation.id}`,
               fallback: true,
             },
           },
-          options: {
-            id: `read_fallback_${event.instagramAccountId}_${event.userId}_${automation.id}`,
-            delayMs: OPENING_DM_READ_FALLBACK_DELAY_MS,
-          },
+          options: { id, delayMs: OPENING_DM_READ_FALLBACK_DELAY_MS },
         });
       }
     }

@@ -49,6 +49,11 @@ const nextFetch: NextFetch = (request, env, ctx) => openNext.fetch(request, env,
 // Workers free plan: 50 subrequests per invocation, counting fetch and every
 // call to D1, Durable Objects and Queues. Raise this on Workers Paid.
 const SUBREQUEST_LIMIT = 50;
+// Kept back from what jobs see as remaining, for the job runner's own calls
+// after a job returns or throws: finishing the job in the Coordinator, the
+// heartbeat, and a retry or continuation message. Without it a job could use
+// the last subrequests and leave its outcome unrecorded.
+const RUNNER_RESERVE = 5;
 
 class Budget {
   readonly limit = SUBREQUEST_LIMIT;
@@ -57,7 +62,7 @@ class Budget {
     this.used += 1;
   }
   remaining(): number {
-    return this.limit - this.used;
+    return this.limit - RUNNER_RESERVE - this.used;
   }
 }
 
@@ -188,10 +193,16 @@ function outboundEnabled(): boolean {
 /** The response to use instead of a real write, or null to send it. */
 function dryRunResponse(input: RequestInfo | URL, init?: RequestInit): Response | null {
   if (outboundEnabled()) return null;
-  const request = input instanceof Request ? input : null;
-  const method = (init?.method ?? request?.method ?? "GET").toUpperCase();
+  // Duck-typed rather than `instanceof Request`: OpenNext swaps the global
+  // Request class for a subclass, so a native Request would fail that check
+  // and its method would be missed. Reading these fields leaves the body alone.
+  const requestLike =
+    typeof input === "object" && !(input instanceof URL)
+      ? (input as { method?: string; url?: string })
+      : null;
+  const method = (init?.method ?? requestLike?.method ?? "GET").toUpperCase();
   if (method === "GET" || method === "HEAD") return null;
-  const url = new URL(request ? request.url : String(input));
+  const url = new URL(requestLike?.url ?? String(input));
   if (WRITES_ALWAYS_ALLOWED.has(url.hostname)) return null;
 
   dryRunCounter += 1;
@@ -243,15 +254,25 @@ function internalRequest(env: Env, pathAndQuery: string, init: RequestInit): Req
   return new Request(new URL(pathAndQuery, env.NEXTAUTH_URL), { ...init, headers });
 }
 
-function queueName(name: string): QueueName | null {
+type ConsumedQueue = QueueName | "dead";
+
+function queueName(name: string): ConsumedQueue | null {
   if (name === "openreply-dm") return "dm";
   if (name === "openreply-jobs") return "jobs";
+  if (name === "openreply-dead") return "dead";
   return null;
 }
 
-// Wait before Cloudflare delivers a message again after the app failed to
-// take it, for example during a deploy.
-const REDELIVERY_DELAY_SECONDS = 60;
+/**
+ * Wait before Cloudflare delivers a message again after the app failed to take
+ * it (a deploy, D1 or the Coordinator down or out of its daily quota). It
+ * doubles from one minute up to an hour, so with max_retries 30 in
+ * wrangler.jsonc a message keeps trying for about a day, the free plan's
+ * retention, before it goes to openreply-dead, where it is recorded.
+ */
+function redeliveryDelaySeconds(attempts: number): number {
+  return Math.min(60 * 2 ** Math.max(0, attempts - 1), 3600);
+}
 
 /** The reel publisher's way in. Bound as OPENREPLY with entrypoint "InternalApi". */
 export class InternalApi extends WorkerEntrypoint<Env> {
@@ -275,13 +296,17 @@ export class InternalApi extends WorkerEntrypoint<Env> {
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
-    let path: string;
+    // Check the path as sent, decoded, and with repeated slashes collapsed, so
+    // no spelling of an internal path reaches Next.js. The routes also check
+    // the internal token themselves.
+    let decoded: string;
     try {
-      path = decodeURIComponent(url.pathname);
+      decoded = decodeURIComponent(url.pathname);
     } catch {
       return Response.json({ error: "Bad request" }, { status: 400 });
     }
-    if (isInternalPath(url.pathname) || isInternalPath(path)) return notFound();
+    const spellings = [url.pathname, decoded].flatMap((p) => [p, p.replace(/\/{2,}/g, "/")]);
+    if (spellings.some(isInternalPath)) return notFound();
 
     let incoming = request;
     if (request.headers.has(INTERNAL_HEADER)) {
@@ -301,7 +326,7 @@ export default {
     const queue = queueName(batch.queue);
     for (const message of batch.messages) {
       if (!queue) {
-        // Only the two app queues have this consumer.
+        // Only the app's three queues have this consumer.
         message.ack();
         continue;
       }
@@ -321,18 +346,20 @@ export default {
             message.ack();
           } else {
             console.error(`[Queue ${queue}] Job route answered ${response.status}`);
-            message.retry({ delaySeconds: REDELIVERY_DELAY_SECONDS });
+            message.retry({ delaySeconds: redeliveryDelaySeconds(message.attempts) });
           }
         } catch (error) {
           console.error(`[Queue ${queue}] Job route failed:`, error);
-          message.retry({ delaySeconds: REDELIVERY_DELAY_SECONDS });
+          message.retry({ delaySeconds: redeliveryDelaySeconds(message.attempts) });
         }
       });
     }
   },
 
   async scheduled(controller: ScheduledController, env: Env): Promise<void> {
-    const due = dueJobs(new Date(controller.scheduledTime));
+    const due = dueJobs(new Date(controller.scheduledTime), {
+      outboundEnabled: env.OUTBOUND_ENABLED === "true",
+    });
     await env.JOBS_QUEUE.sendBatch(
       due.map(({ id, job }) => ({ body: { id, attempt: 1, job } }))
     );

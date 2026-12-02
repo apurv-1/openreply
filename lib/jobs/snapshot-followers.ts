@@ -17,16 +17,20 @@ const SUBREQUESTS_PER_ACCOUNT = 10;
  * Instagram retains only ~30 days of account insights, so this job is the only
  * source of longer-range follower history. Missing a run loses that day
  * permanently; there is no way to backfill beyond the insights window. A rerun
- * on the same day overwrites that day's row, so continuing is safe.
+ * on the same day overwrites that day's row, so retrying is safe.
  */
-export async function snapshotFollowers(): Promise<{
+/** `after` is the last account a previous run finished (ContinueLater). */
+export async function snapshotFollowers(after?: string): Promise<{
   accounts: number;
   recorded: number;
   backfilled: number;
   failures: number;
 }> {
   const accounts = await prisma.instagramAccount.findMany({
-    where: { accessToken: { not: "" } },
+    where: {
+      accessToken: { not: "" },
+      ...(after !== undefined ? { id: { gt: after } } : {}),
+    },
     select: { id: true, workspaceId: true, username: true, instagramId: true, accessToken: true },
     orderBy: { id: "asc" },
   });
@@ -35,10 +39,13 @@ export async function snapshotFollowers(): Promise<{
   let backfilled = 0;
   let failures = 0;
 
+  let lastDone: string | undefined;
   for (const account of accounts) {
-    if (!hasBudgetFor(SUBREQUESTS_PER_ACCOUNT)) {
-      throw new ContinueLater("snapshot-followers has more accounts");
+    // At least one account per run, so every continuation makes progress.
+    if (lastDone !== undefined && !hasBudgetFor(SUBREQUESTS_PER_ACCOUNT)) {
+      throw new ContinueLater("snapshot-followers has more accounts", lastDone);
     }
+    lastDone = account.id;
     try {
       const token = decryptToken(account.accessToken);
       const info = await getUserInfo(token);

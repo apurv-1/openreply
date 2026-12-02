@@ -22,7 +22,16 @@ async function checkDatabase(): Promise<HealthCheck> {
   }
 }
 
+// The endpoint is public. Each check spends a D1 read and a Durable Object
+// request, which the free plan caps per day, so one answer serves every
+// request to this isolate for this long.
+const CACHE_MS = 30_000;
+let cached: { at: number; body: unknown; status: number } | null = null;
+
 export async function GET() {
+  if (cached && Date.now() - cached.at < CACHE_MS) {
+    return NextResponse.json(cached.body, { status: cached.status });
+  }
   const [database, worker] = await Promise.all([
     checkDatabase(),
     getWorkerHealth()
@@ -33,8 +42,8 @@ export async function GET() {
   const healthy = database.status === "ok" && worker.healthy;
 
   // Public endpoint: only states and ages, no error text or internals.
-  return NextResponse.json(
-    { status: healthy ? "ok" : "degraded", checks: { database, worker } },
-    { status: healthy ? 200 : 503 }
-  );
+  const body = { status: healthy ? "ok" : "degraded", checks: { database, worker } };
+  const status = healthy ? 200 : 503;
+  cached = { at: Date.now(), body, status };
+  return NextResponse.json(body, { status });
 }

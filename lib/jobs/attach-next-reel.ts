@@ -20,7 +20,10 @@ function isReel(media: InstagramMedia): boolean {
 // The media request plus one update per campaign, for a typical account.
 const SUBREQUESTS_PER_ACCOUNT = 6;
 
-export async function attachNextReel(): Promise<{ checked: number; bound: number; failedAccounts: number }> {
+/** `after` is the last account a previous run finished (ContinueLater). */
+export async function attachNextReel(
+  after?: string
+): Promise<{ checked: number; bound: number; failedAccounts: number }> {
   const pending = await prisma.automation.findMany({
     where: { pendingNextReel: true, platform: "INSTAGRAM" },
     include: { instagramAccount: true },
@@ -43,11 +46,18 @@ export async function attachNextReel(): Promise<{ checked: number; bound: number
   let checked = 0;
   const failures: string[] = [];
 
-  for (const { account, automations } of byAccount.values()) {
-    // Campaigns bound so far are no longer pending, so the next run skips them.
-    if (!hasBudgetFor(SUBREQUESTS_PER_ACCOUNT + automations.length)) {
-      throw new ContinueLater("attach-next-reel has more accounts");
+  // In id order, so a continuation can resume after the last account done.
+  const accounts = [...byAccount.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .filter(([accountId]) => after === undefined || accountId > after);
+
+  let lastDone: string | undefined;
+  for (const [accountId, { account, automations }] of accounts) {
+    // At least one account per run, so every continuation makes progress.
+    if (lastDone !== undefined && !hasBudgetFor(SUBREQUESTS_PER_ACCOUNT + automations.length)) {
+      throw new ContinueLater("attach-next-reel has more accounts", lastDone);
     }
+    lastDone = accountId;
     checked += automations.length;
     if (!account?.accessToken) continue;
 

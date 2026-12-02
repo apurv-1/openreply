@@ -33,20 +33,20 @@ Run these from openreply's repository root on the Mac unless a step says otherwi
 
    From now on the tunnel answers Meta's webhooks with an error, so Meta keeps them and retries for up to 36 hours.
    Once step 3 is done, those retries land on Cloudflare.
-   Let the worker finish what is already queued, until this prints 0:
+   Let the worker finish what is already queued.
+   Run this until it prints `0 0 0` (waiting, running, delayed):
 
    ```bash
-   docker exec openreply-prod-redis-1 redis-cli LLEN bull:dm-processing:wait
+   docker exec openreply-prod-redis-1 sh -c 'echo $(redis-cli LLEN bull:dm-processing:wait) $(redis-cli LLEN bull:dm-processing:active) $(redis-cli ZCARD bull:dm-processing:delayed)'
    ```
 
+   The delayed count holds DM retries (5, 15 and 45 minutes apart), 30-minute rate-limit retries and five-minute read fallbacks, so it can take up to 45 minutes to reach 0.
+   If it must be cut short, the comments behind those jobs keep a PENDING or FAILED row in the DM log and get no DM.
    Then stop the worker and cron:
 
    ```bash
    docker compose -f compose.production.yml stop worker cron
    ```
-
-   Delayed jobs still in Redis are dropped: five-minute read fallbacks and 30-minute rate-limit retries.
-   The worker's own log shows them if any matter.
 
 2. **Copy the data.**
 
@@ -56,6 +56,7 @@ Run these from openreply's repository root on the Mac unless a step says otherwi
 
    This empties D1, copies all 19 tables and the YouTube poll state from Redis, and compares row counts.
    Stop here if any table says MISMATCH.
+   Until step 3, the Worker's cron leaves the YouTube sweep out, because outbound writes are still off; a dry-run sweep would record fake replies in the fresh copy.
 
 3. **Turn outbound writes on and take the hostname.**
    In `wrangler.jsonc`:
@@ -109,10 +110,12 @@ Run these from openreply's repository root on the Mac unless a step says otherwi
 
 The Mac stack is unchanged apart from being stopped.
 
-1. `docker compose -f compose.production.yml up -d` in the main checkout.
-2. Remove the `openreply.clipkit.cloud/*` route from `wrangler.jsonc`, set `OUTBOUND_ENABLED` back to `"false"`, and `npm run cf:deploy`.
+1. Remove the `openreply.clipkit.cloud/*` route from `wrangler.jsonc` and `npm run cf:deploy`, leaving `OUTBOUND_ENABLED` at `"true"`.
    Traffic goes back through the tunnel at once.
-3. The publisher's `move` is one way: its queue now lives in its Durable Object.
+   Keep outbound on: messages still in the Cloudflare queues are real comments, and with outbound off they would be handled as dry runs and recorded as sent.
+2. Watch `npx wrangler queues list` (or `npx wrangler tail`) until `openreply-dm` has no backlog, then set `OUTBOUND_ENABLED` to `"false"` and deploy again.
+3. `docker compose -f compose.production.yml up -d` in the main checkout.
+4. The publisher's `move` is one way: its queue now lives in its Durable Object.
    To post from the Mac again, re-add the queued reels there with `bin/schedule add`.
 
 DMs sent from Cloudflare in the meantime are recorded in D1, not Postgres.

@@ -12,13 +12,13 @@
 
 import { NextResponse, type NextRequest } from "next/server";
 import { isInternalCall } from "@/lib/cloudflare/internal";
-import { runQueueMessage } from "@/lib/queue/runner";
+import { recordDeadLetter, runQueueMessage } from "@/lib/queue/runner";
 import type { QueueName } from "@/lib/queue/types";
 
 export const dynamic = "force-dynamic";
 
-function isQueueName(value: unknown): value is QueueName {
-  return value === "dm" || value === "jobs";
+function isQueueName(value: unknown): value is QueueName | "dead" {
+  return value === "dm" || value === "jobs" || value === "dead";
 }
 
 export async function POST(request: NextRequest) {
@@ -45,9 +45,11 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ result: "malformed" });
   }
 
-  const result = await runQueueMessage(
-    body.queue,
-    envelope as Parameters<typeof runQueueMessage>[1]
-  );
+  const typed = envelope as Parameters<typeof runQueueMessage>[1];
+  if (body.queue === "dead") {
+    await recordDeadLetter(typed);
+    return NextResponse.json({ result: "recorded" });
+  }
+  const result = await runQueueMessage(body.queue, typed);
   return NextResponse.json({ result });
 }

@@ -12,7 +12,7 @@ const SUBREQUESTS_PER_ACCOUNT = 3;
  * Resets monthly DM usage and refreshes Instagram long-lived tokens that
  * expire within ten days. Runs daily at 05:00 UTC.
  */
-export async function refreshTokens(): Promise<{
+export async function refreshTokens(after?: string): Promise<{
   refreshed: number;
   failed: number;
   workspacesReset: number;
@@ -35,21 +35,27 @@ export async function refreshTokens(): Promise<{
   const cutoffDate = new Date();
   cutoffDate.setDate(cutoffDate.getDate() + DAYS_BEFORE_EXPIRY);
 
+  // In id order from the cursor, so a continuation resumes after the last
+  // account and a failing account is not retried in a loop.
   const accountsToRefresh = await prisma.instagramAccount.findMany({
     where: {
       accessToken: { not: "" },
       tokenExpiresAt: { not: null, lte: cutoffDate },
+      ...(after !== undefined ? { id: { gt: after } } : {}),
     },
     select: { id: true, workspaceId: true, username: true, accessToken: true },
+    orderBy: { id: "asc" },
   });
 
   let refreshed = 0;
   let failed = 0;
+  let lastDone: string | undefined;
   for (const account of accountsToRefresh) {
-    // Refreshed accounts move past the cutoff, so a continuation skips them.
-    if (!hasBudgetFor(SUBREQUESTS_PER_ACCOUNT)) {
-      throw new ContinueLater("refresh-tokens has more accounts");
+    // At least one account per run, so every continuation makes progress.
+    if (lastDone !== undefined && !hasBudgetFor(SUBREQUESTS_PER_ACCOUNT)) {
+      throw new ContinueLater("refresh-tokens has more accounts", lastDone);
     }
+    lastDone = account.id;
     try {
       const currentToken = decryptToken(account.accessToken);
       const { accessToken: newToken, expiresIn } =

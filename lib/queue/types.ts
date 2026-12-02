@@ -54,6 +54,11 @@ export interface QueueEnvelope<Job> {
   id: string;
   attempt: number;
   job: Job;
+  /**
+   * Where a job that stopped early to stay inside its subrequest budget left
+   * off (ContinueLater), so the continuation does not start over.
+   */
+  cursor?: string;
 }
 
 export type QueueName = "dm" | "jobs";

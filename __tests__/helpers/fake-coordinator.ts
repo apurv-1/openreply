@@ -59,6 +59,8 @@ export class FakeCoordinator implements CoordinatorStub {
 
   get = vi.fn(async (key: string) => this.read(key));
 
+  getMany = vi.fn(async (keys: string[]) => keys.map((key) => this.read(key)));
+
   take = vi.fn(async (key: string) => {
     const value = this.read(key);
     this.entries.delete(key);
@@ -74,6 +76,31 @@ export class FakeCoordinator implements CoordinatorStub {
     if (holder !== null && holder !== owner) return false;
     this.write(lock, owner, leaseMs);
     return true;
+  });
+
+  beginJob = vi.fn(
+    async (
+      id: string,
+      owner: string,
+      leaseMs: number,
+      maxStarts: number,
+      startsTtlMs: number
+    ): Promise<"duplicate" | "busy" | "exhausted" | "started"> => {
+      if (this.read(`done:${id}`) !== null) return "duplicate";
+      const holder = this.read(`lease:${id}`);
+      if (holder !== null && holder !== owner) return "busy";
+      this.write(`lease:${id}`, owner, leaseMs);
+      const starts = Number(this.read(`starts:${id}`)) || 0;
+      if (starts >= maxStarts) return "exhausted";
+      this.write(`starts:${id}`, String(starts + 1), startsTtlMs);
+      return "started";
+    }
+  );
+
+  finishJob = vi.fn(async (id: string, owner: string, doneTtlMs: number | null) => {
+    if (doneTtlMs !== null) this.write(`done:${id}`, "1", doneTtlMs);
+    this.entries.delete(`starts:${id}`);
+    if (this.read(`lease:${id}`) === owner) this.entries.delete(`lease:${id}`);
   });
 
   release = vi.fn(async (lock: string, owner: string) => {

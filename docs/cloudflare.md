@@ -35,16 +35,25 @@ The cutover from the Mac stack is in [cloudflare-cutover.md](cloudflare-cutover.
 Cloudflare Queues deliver every message at least once and have no job ids.
 `lib/queue/runner.ts` restores what BullMQ gave:
 
-- One consumer per job id at a time, through a lease in the Coordinator.
+- One consumer per job id at a time.
+  Checking the done marker and taking the lease are one Coordinator call (`beginJob`), so two copies cannot both start.
   A copy that arrives while the lease is held is sent back with a five-minute delay.
 - A job that succeeded is never run again for a week, through a done marker.
   A webhook that Meta delivers twice is dropped this way.
 - A failed DM job is tried three times in all, 5, 15 and 45 minutes apart.
   After the last try, the failure is written to `OperationalEvent` and shows on the diagnostics page.
+- A job that keeps getting killed by a Worker limit never reaches its error handling.
+  The Coordinator counts its unfinished starts, and after four the job is recorded as failed and dropped instead of rerunning forever.
+
+If the app cannot take a message at all, for example because D1 or the Coordinator is down or out of its daily quota, Cloudflare redelivers it.
+The delay doubles from a minute to an hour, for about a day, which is the free plan's retention.
+A message that still fails goes to `openreply-dead`, whose consumer records it as an `OperationalEvent`.
 
 Within a job, the existing checks still apply.
 `DmLog` holds one row per campaign and comment, and a comment whose DM is `SENT` is never sent again.
 Instagram itself also accepts only one private reply per comment.
+Sends that Instagram does not deduplicate are guarded by a marker written before the send (`lib/queue/send-once.ts`): public comment replies, written replies, and direct messages after a button tap.
+If a run is killed after such a send, the retry finds the marker and does not send again; a missing reply is preferred to a duplicate.
 
 The cron tick queues these jobs, by the tick's scheduled time in UTC:
 
@@ -68,6 +77,18 @@ When they run low, they stop at a safe point and throw `ContinueLater`, and the 
 The YouTube sweep, the DM job (one comment matching several campaigns) and the daily jobs all do this.
 Each queue consumer takes one message per invocation, so messages never share a budget.
 
+The job runner keeps five subrequests back from what jobs see, so it can always record a job's outcome.
+Lock polling is short (about six tries) for the same reason.
+
+**Daily quotas as an attack surface.**
+D1 writes (100,000 a day) and Durable Object requests (100,000 a day) are shared with the DM jobs.
+Routes anyone can call must not spend them per request.
+`/r/<slug>` records one click per visitor and link per ten minutes, deduplicated in the edge cache.
+An unsigned webhook is logged once per ten minutes through the same cache.
+`/api/health` caches its answer for 30 seconds.
+The magic-link sign-in still writes a token and sends an email per request, as it did on the Mac.
+A Cloudflare rate-limiting rule on `/api/auth/*`, `/r/*` and `/api/health` closes the rest; the free plan includes one rule.
+
 **10 ms of CPU per invocation.**
 Waiting on the network does not count.
 Measure the dashboard after each deploy (`wrangler tail` shows CPU per request).
@@ -88,6 +109,7 @@ It answers Meta and YouTube writes with a fake success and logs `[dry run]`, so 
 Writes to any other host fail.
 Google token refresh, Instagram's OAuth code exchange and the sign-in email are always allowed.
 `refresh-tokens` also skips the Instagram token refresh while the switch is off, because the Mac refreshes the same tokens.
+The YouTube sweep does not run while the switch is off: its fake replies would be recorded as sent in the copied data.
 
 ## Transactions
 

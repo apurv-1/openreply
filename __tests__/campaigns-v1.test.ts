@@ -9,7 +9,10 @@ import { INTERNAL_HEADER, INTERNAL_TOKEN_SYMBOL } from "../lib/cloudflare/intern
 
 const { mockPrisma, mockWithLock, store, calls } = vi.hoisted(() => {
   // The campaigns that exist, so a second request sees the first one's row.
-  const store: { automations: Record<string, unknown>[] } = { automations: [] };
+  const store: {
+    automations: Record<string, unknown>[];
+    links: Record<string, unknown>[];
+  } = { automations: [], links: [] };
   // Lock and read order, to show each request locks before it looks.
   const calls: string[] = [];
   const mockPrisma = {
@@ -20,6 +23,12 @@ const { mockPrisma, mockWithLock, store, calls } = vi.hoisted(() => {
       findMany: vi.fn(),
       create: vi.fn(),
       update: vi.fn(),
+    },
+    trackedLink: {
+      createMany: vi.fn(),
+      create: vi.fn(),
+      findMany: vi.fn(),
+      count: vi.fn(),
     },
   };
   const mockWithLock = vi.fn(
@@ -134,6 +143,7 @@ beforeEach(() => {
   vi.stubEnv("OPENREPLY_API_KEY", API_KEY);
   globals[INTERNAL_TOKEN_SYMBOL] = WORKER_TOKEN;
   store.automations = [];
+  store.links = [];
   calls.length = 0;
 
   mockPrisma.instagramAccount.findUnique.mockImplementation(
@@ -163,17 +173,38 @@ beforeEach(() => {
   );
   mockPrisma.automation.create.mockImplementation(
     async ({ data }: { data: Record<string, unknown> }) => {
-      const row = { id: `auto_${store.automations.length + 1}`, ...data, trackedLinks: [] };
+      const row = { id: `auto_${store.automations.length + 1}`, ...data };
       store.automations.push(row);
+      return { ...row };
+    }
+  );
+  mockPrisma.trackedLink.createMany.mockImplementation(
+    async ({ data }: { data: Record<string, unknown>[] }) => {
+      store.links.push(...data.map((link, i) => ({ id: `link_${store.links.length + i + 1}`, ...link })));
+      return { count: data.length };
+    }
+  );
+  mockPrisma.trackedLink.create.mockImplementation(
+    async ({ data }: { data: Record<string, unknown> }) => {
+      const row = { id: `link_${store.links.length + 1}`, ...data };
+      store.links.push(row);
       return row;
     }
+  );
+  mockPrisma.trackedLink.findMany.mockImplementation(
+    async ({ where }: { where: { automationId: string } }) =>
+      store.links.filter((link) => link.automationId === where.automationId)
+  );
+  mockPrisma.trackedLink.count.mockImplementation(
+    async ({ where }: { where: { automationId: string } }) =>
+      store.links.filter((link) => link.automationId === where.automationId).length
   );
   mockPrisma.automation.findMany.mockResolvedValue([]);
   mockPrisma.automation.update.mockImplementation(
     async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
       const row = store.automations.find((a) => a.id === where.id)!;
       Object.assign(row, data);
-      return row;
+      return { ...row };
     }
   );
 });
@@ -450,17 +481,123 @@ describe("POST /api/v1/campaigns", () => {
       // Trimmed and de-duplicated, first occurrence first.
       publicReplyMessages: ["Sent.", "Check your DMs."],
       publicReplyMessage: "Sent.",
-      isActive: true,
+      // Created switched off, and switched on once its link exists.
+      isActive: false,
       wholeWordMatch: true,
-      trackedLinks: {
-        create: [
-          expect.objectContaining({
-            label: "Primary campaign link",
-            destinationUrl: "https://www.cnbc.com/article",
-          }),
-        ],
-      },
     });
+    expect(data.trackedLinks).toBeUndefined();
+    expect(mockPrisma.trackedLink.createMany).toHaveBeenCalledWith({
+      data: [
+        expect.objectContaining({
+          workspaceId: "ws_1",
+          automationId: "auto_1",
+          label: "Primary campaign link",
+          destinationUrl: "https://www.cnbc.com/article",
+        }),
+      ],
+    });
+    expect(mockPrisma.automation.update).toHaveBeenCalledWith({
+      where: { id: "auto_1" },
+      data: { isActive: true },
+    });
+    expect(mockPrisma.trackedLink.createMany.mock.invocationCallOrder[0]).toBeLessThan(
+      mockPrisma.automation.update.mock.invocationCallOrder[0]
+    );
+    expect(store.automations[0].isActive).toBe(true);
+  });
+
+  it("returns the campaign with the links it read back", async () => {
+    const { createInstagramCampaign, v1ToInstagramInput } = await import(
+      "../lib/campaigns/create"
+    );
+    const { v1CampaignSchema } = await import("../lib/campaigns/schema");
+    const body = v1CampaignSchema.parse(validInstagramBody());
+    if (body.platform !== "instagram") throw new Error("expected an Instagram body");
+
+    const automation = await createInstagramCampaign(mockPrisma as never, {
+      workspaceId: "ws_1",
+      instagramAccountId: account.id,
+      input: v1ToInstagramInput(body),
+    });
+
+    expect(automation).toMatchObject({ id: "auto_1", isActive: true });
+    expect(automation.trackedLinks).toEqual([
+      expect.objectContaining({ automationId: "auto_1", destinationUrl: "https://www.cnbc.com/article" }),
+    ]);
+    expect(mockPrisma.trackedLink.findMany).toHaveBeenCalledWith({
+      where: { automationId: "auto_1" },
+      orderBy: { createdAt: "asc" },
+    });
+  });
+
+  const MINUTE = 60_000;
+  function cutOff(minutesAgo: number) {
+    store.automations.push({
+      id: "auto_1",
+      instagramAccountId: account.id,
+      postId: "18000000000000001",
+      isActive: false,
+      replyContext: null,
+      createdAt: new Date(Date.now() - minutesAgo * MINUTE),
+    });
+  }
+
+  it("finishes a recent campaign whose create was cut off before its link, on the retry", async () => {
+    // The row exists, switched off, and its link was never written.
+    cutOff(2);
+
+    const res = await postCampaign(campaignRequest(validInstagramBody()));
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ id: "auto_1", created: false });
+    expect(mockPrisma.automation.create).not.toHaveBeenCalled();
+    expect(mockPrisma.trackedLink.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        workspaceId: "ws_1",
+        automationId: "auto_1",
+        label: "Primary campaign link",
+        destinationUrl: "https://www.cnbc.com/article",
+      }),
+    });
+    expect(store.automations[0].isActive).toBe(true);
+  });
+
+  it("switches on a recent cut-off create that already has its link, without a second link", async () => {
+    cutOff(2);
+    store.links.push({ id: "link_1", automationId: "auto_1" });
+
+    const res = await postCampaign(campaignRequest(validInstagramBody()));
+
+    expect(res.status).toBe(200);
+    expect(mockPrisma.trackedLink.create).not.toHaveBeenCalled();
+    expect(store.automations[0].isActive).toBe(true);
+  });
+
+  it("switches on a recent cut-off create when the request has no link", async () => {
+    cutOff(2);
+
+    await postCampaign(
+      campaignRequest(
+        validInstagramBody({ dmMessage: "Here are the sources.", linkUrl: undefined, linkLabel: undefined })
+      )
+    );
+
+    expect(mockPrisma.trackedLink.count).not.toHaveBeenCalled();
+    expect(mockPrisma.trackedLink.create).not.toHaveBeenCalled();
+    expect(store.automations[0].isActive).toBe(true);
+  });
+
+  it("leaves a campaign paused by hand alone once the create window has passed", async () => {
+    cutOff(45);
+
+    const res = await postCampaign(campaignRequest(validInstagramBody()));
+
+    expect(res.status).toBe(200);
+    expect(mockPrisma.trackedLink.create).not.toHaveBeenCalled();
+    expect(mockPrisma.automation.update).not.toHaveBeenCalledWith(
+      expect.objectContaining({ data: { isActive: true } })
+    );
+    expect(store.automations[0].isActive).toBe(false);
   });
 
   it("stores the reel's own follow prompt with the follow gate", async () => {
@@ -520,6 +657,7 @@ describe("POST /api/v1/campaigns", () => {
       data: Record<string, unknown>;
     };
     expect(data.trackedLinks).toBeUndefined();
+    expect(mockPrisma.trackedLink.createMany).not.toHaveBeenCalled();
     // Any-word campaigns store no keywords, as in the dashboard.
     expect(data.keywords).toEqual([]);
   });

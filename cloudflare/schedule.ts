@@ -21,7 +21,16 @@ export interface DueJob {
 
 const TICK_MINUTES = 15;
 
-export function dueJobs(scheduledTime: Date): DueJob[] {
+/**
+ * `outboundEnabled` is false before the cutover. The YouTube sweep is then
+ * left out: its dry-run replies would be recorded as sent and move each
+ * campaign's cursor past real comments in the copied data, and the copy taken
+ * at the cutover must start exactly where the Mac stopped.
+ */
+export function dueJobs(
+  scheduledTime: Date,
+  options: { outboundEnabled: boolean }
+): DueJob[] {
   const slot = new Date(scheduledTime);
   slot.setUTCSeconds(0, 0);
   slot.setUTCMinutes(slot.getUTCMinutes() - (slot.getUTCMinutes() % TICK_MINUTES));
@@ -36,7 +45,9 @@ export function dueJobs(scheduledTime: Date): DueJob[] {
   if (firstTickOfHour) {
     // YouTube has no comment webhooks; each campaign has its own cadence
     // inside the sweep (lib/youtube/poller.ts pollEveryMs).
-    due.push({ id: `youtube-sweep:${key}`, job: { name: "youtube-sweep" } });
+    if (options.outboundEnabled) {
+      due.push({ id: `youtube-sweep:${key}`, job: { name: "youtube-sweep" } });
+    }
     if (hour === 5) {
       due.push({ id: `refresh-tokens:${key}`, job: { name: "refresh-tokens" } });
     }

@@ -39,11 +39,13 @@ export async function withLock<T>(
   options: { leaseMs?: number; waitMs?: number } = {}
 ): Promise<T> {
   const leaseMs = options.leaseMs ?? 60_000;
-  const waitMs = options.waitMs ?? 10_000;
+  // Each try is a subrequest, of which an invocation has few, so the waits
+  // start long and the total is short: about six tries in five seconds.
+  const waitMs = options.waitMs ?? 5_000;
   const stub = coordinator(scope);
   const owner = crypto.randomUUID();
   const deadline = Date.now() + waitMs;
-  let delay = 50;
+  let delay = 200;
   while (!(await stub.acquire(lock, owner, leaseMs))) {
     if (Date.now() + delay > deadline) throw new LockUnavailableError(lock);
     await sleep(delay);

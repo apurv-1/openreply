@@ -27,6 +27,8 @@ import {
   reserveWorkspaceDMSend,
 } from "@/lib/billing/usage";
 import { ContinueLater, hasBudgetFor } from "@/lib/cloudflare/budget";
+import { LockUnavailableError } from "@/lib/cloudflare/coordinator";
+import { sendOnce, UNKNOWN_OUTCOME } from "./send-once";
 import { reserveInstagramPublicReply } from "@/lib/campaigns/reply-rotation";
 import { writeReply } from "@/lib/replies/writer";
 import { asInstagramCampaign } from "@/lib/campaigns/platform";
@@ -57,6 +59,19 @@ export interface DmJobRun<Data> {
 // campaign that might not fit and continues in a new invocation; campaigns
 // already handled are skipped there by their DmLog rows.
 const SUBREQUESTS_PER_CAMPAIGN = 25;
+// What must be left before the public reply: the rotation lock (which may
+// poll), its three queries, the send marker, the send and the log update.
+const SUBREQUESTS_FOR_PUBLIC_REPLY = 16;
+// What must be left before the DM: the usage counter, the rate limiter, the
+// follow check, up to two sends, the log update, and undoing the usage
+// counter after a failure.
+const SUBREQUESTS_FOR_DM = 10;
+// What must be left before a written public reply: the send marker, the send
+// and the log update.
+const SUBREQUESTS_FOR_WRITTEN_REPLY = 4;
+// What must be left before a reveal after a button tap: the usage counter, the
+// send marker, up to two sends, the follow-up marker and send, and the log row.
+const SUBREQUESTS_FOR_REVEAL = 12;
 
 function formatError(error: unknown): string {
   if (error instanceof MetaApiError) {
@@ -296,6 +311,11 @@ async function processComment(job: DmJobRun<ProcessCommentJob>): Promise<void> {
       replyPool.length > 0 &&
       !existingLog?.publicReplySentAt
     ) {
+      // The lock behind the rotation can poll a few times, and the send
+      // must not be the call that runs out of subrequests.
+      if (!hasBudgetFor(SUBREQUESTS_FOR_PUBLIC_REPLY)) {
+        throw new ContinueLater(`public reply for comment ${commentId}`);
+      }
       try {
         // Least-used text first, recorded before sending so a retry reuses it.
         const chosen =
@@ -310,14 +330,27 @@ async function processComment(job: DmJobRun<ProcessCommentJob>): Promise<void> {
           commenterName,
           trackedLinks: automation.trackedLinks,
         });
-        await sendCommentReply(accessToken, commentId, publicReply);
+        const outcome = await sendOnce(
+          instagramAccountId,
+          `public-reply:${automation.id}:${commentId}`,
+          () => sendCommentReply(accessToken, commentId, publicReply)
+        );
         await prisma.dmLog.update({
           where: {
             automationId_commentId: { automationId: automation.id, commentId },
           },
-          data: { publicReplySentAt: new Date(), publicReplyError: null },
+          // An earlier attempt whose outcome is unknown counts as sent, so
+          // the reply is never posted twice.
+          data: {
+            publicReplySentAt: new Date(),
+            publicReplyError: outcome.sent ? null : UNKNOWN_OUTCOME,
+          },
         });
       } catch (error) {
+        // These mean "try the whole job again", not "the reply failed".
+        if (error instanceof ContinueLater || error instanceof LockUnavailableError) {
+          throw error;
+        }
         console.error(
           "[DM Worker] Public comment reply failed:",
           formatError(error)
@@ -337,6 +370,11 @@ async function processComment(job: DmJobRun<ProcessCommentJob>): Promise<void> {
     // this run needed. Don't re-send the DM.
     if (!needsDm) continue;
 
+    // Checked before the usage counter is taken, so stopping here leaves
+    // nothing to undo.
+    if (!hasBudgetFor(SUBREQUESTS_FOR_DM)) {
+      throw new ContinueLater(`DM for comment ${commentId}`);
+    }
     const usage = await reserveWorkspaceDMSend(automation.workspaceId);
     if (!usage.allowed) {
       await prisma.dmLog.update({
@@ -503,6 +541,10 @@ async function processComment(job: DmJobRun<ProcessCommentJob>): Promise<void> {
             buttons
           );
         } catch (buttonError) {
+          // Only a rejection from Instagram means the button DM did not go
+          // out. A timeout or network error may have delivered it, and the
+          // inline fallback would then be a second DM.
+          if (!(buttonError instanceof MetaApiError)) throw buttonError;
           // Button template rejected; send as text with inline links instead.
           console.log(
             "[DM Worker] Button template rejected, falling back to inline link:",
@@ -657,12 +699,24 @@ async function replyToOrdinaryComment(
       text = decision.text;
       await prisma.instagramReplyLog.update({ where, data: { replyText: text } });
     }
-    const sent = await sendCommentReply(accessToken, commentId, text);
+    if (!hasBudgetFor(SUBREQUESTS_FOR_WRITTEN_REPLY)) {
+      throw new ContinueLater(`written reply for comment ${commentId}`);
+    }
+    const replyText = text;
+    const outcome = await sendOnce(
+      data.instagramAccountId,
+      `written-reply:${campaign.id}:${commentId}`,
+      () => sendCommentReply(accessToken, commentId, replyText)
+    );
     await prisma.instagramReplyLog.update({
       where,
-      data: { status: "SENT", replyId: sent.id, attempts: attempt, error: null },
+      // An earlier attempt whose outcome is unknown is not repeated.
+      data: outcome.sent
+        ? { status: "SENT", replyId: outcome.value.id, attempts: attempt, error: null }
+        : { status: "FAILED", attempts: attempt, error: UNKNOWN_OUTCOME },
     });
   } catch (error) {
+    if (error instanceof ContinueLater) throw error;
     console.error("[DM Worker] Ordinary comment reply failed:", formatError(error));
     await prisma.instagramReplyLog
       .update({
@@ -754,13 +808,15 @@ async function processPostback(job: DmJobRun<ProcessPostbackJob>): Promise<void>
         commenterName,
       });
       try {
-        await sendDirectMessageWithButton(
-          accessToken,
-          automation.instagramAccount.instagramId,
-          userId,
-          promptText,
-          automation.followPromptButtonLabel || DEFAULT_FOLLOW_BUTTON,
-          `followcheck:${automation.id}`
+        await sendOnce(instagramAccountId, `follow-prompt:${job.id}`, () =>
+          sendDirectMessageWithButton(
+            accessToken,
+            automation.instagramAccount.instagramId,
+            userId,
+            promptText,
+            automation.followPromptButtonLabel || DEFAULT_FOLLOW_BUTTON,
+            `followcheck:${automation.id}`
+          )
         );
       } catch (error) {
         console.log(
@@ -772,6 +828,11 @@ async function processPostback(job: DmJobRun<ProcessPostbackJob>): Promise<void>
     }
   }
 
+  // Checked before the usage counter is taken, so stopping here leaves
+  // nothing to undo.
+  if (!hasBudgetFor(SUBREQUESTS_FOR_REVEAL)) {
+    throw new ContinueLater(`reveal for ${userId}`);
+  }
   const usage = await reserveWorkspaceDMSend(automation.workspaceId);
   if (!usage.allowed) {
     await prisma.dmLog.upsert({
@@ -795,71 +856,79 @@ async function processPostback(job: DmJobRun<ProcessPostbackJob>): Promise<void>
   }
 
   try {
-    if (automation.trackedLinks.length > 0) {
-      // Try button template first; if Meta rejects it, fall back to inline links.
-      const bodyText =
-        renderMessageWithoutLink({
+    // A tap's job id marks the reveal, so a run killed after the send does
+    // not DM the same person twice (lib/queue/send-once.ts).
+    const reveal = await sendOnce(instagramAccountId, `reveal:${job.id}`, async () => {
+      if (automation.trackedLinks.length > 0) {
+        // Try button template first; if Meta rejects it, fall back to inline links.
+        const bodyText =
+          renderMessageWithoutLink({
+            message: automation.dmMessage,
+            commenterName,
+          }) || "Here's your link:";
+        const buttons = buildLinkButtons(
+          automation.trackedLinks,
+          automation.linkButtonLabel
+        );
+
+        try {
+          await sendDirectMessageWithLinkButton(
+            accessToken,
+            automation.instagramAccount.instagramId,
+            userId,
+            bodyText,
+            buttons
+          );
+        } catch (buttonError) {
+          // Only a rejection from Instagram means the button DM did not go
+          // out. A timeout or network error may have delivered it, and the
+          // inline fallback would then be a second DM.
+          if (!(buttonError instanceof MetaApiError)) throw buttonError;
+          // Button template rejected; send as text with inline links instead.
+          console.log(
+            "[DM Worker] Button template rejected in postback, falling back to inline link:",
+            formatError(buttonError)
+          );
+          const fallbackMessage = buildInlineLinkFallback(
+            automation.dmMessage,
+            commenterName,
+            automation.trackedLinks,
+            bodyText
+          );
+          await sendDirectMessage(
+            accessToken,
+            automation.instagramAccount.instagramId,
+            userId,
+            fallbackMessage
+          );
+        }
+      } else {
+        const revealMessage = renderMessageWithTracking({
           message: automation.dmMessage,
           commenterName,
-        }) || "Here's your link:";
-      const buttons = buildLinkButtons(
-        automation.trackedLinks,
-        automation.linkButtonLabel
-      );
-
-      try {
-        await sendDirectMessageWithLinkButton(
-          accessToken,
-          automation.instagramAccount.instagramId,
-          userId,
-          bodyText,
-          buttons
-        );
-      } catch (buttonError) {
-        // Button template rejected; send as text with inline links instead.
-        console.log(
-          "[DM Worker] Button template rejected in postback, falling back to inline link:",
-          formatError(buttonError)
-        );
-        const fallbackMessage = buildInlineLinkFallback(
-          automation.dmMessage,
-          commenterName,
-          automation.trackedLinks,
-          bodyText
-        );
+          trackedLinks: automation.trackedLinks,
+        });
         await sendDirectMessage(
           accessToken,
           automation.instagramAccount.instagramId,
           userId,
-          fallbackMessage
+          revealMessage
         );
       }
-    } else {
-      const revealMessage = renderMessageWithTracking({
-        message: automation.dmMessage,
-        commenterName,
-        trackedLinks: automation.trackedLinks,
-      });
-      await sendDirectMessage(
-        accessToken,
-        automation.instagramAccount.instagramId,
-        userId,
-        revealMessage
-      );
-    }
+    });
     // Optional appreciation follow-up: once the link has been delivered on a
     // confirmed follow, send a short thank-you. Best-effort — a failure here
     // must not flip the reveal (already sent) to a failed state.
     if (automation.followUpEnabled && automation.followUpMessage?.trim()) {
       try {
-        await sendDirectMessage(
-          accessToken,
-          automation.instagramAccount.instagramId,
-          userId,
-          renderMessageWithoutLink({
-            message: automation.followUpMessage,
-            commenterName,
-          })
+        const followUpMessage = automation.followUpMessage;
+        await sendOnce(instagramAccountId, `follow-up:${job.id}`, () =>
+          sendDirectMessage(
+            accessToken,
+            automation.instagramAccount.instagramId,
+            userId,
+            renderMessageWithoutLink({ message: followUpMessage, commenterName })
+          )
         );
       } catch (followUpError) {
         console.log(
@@ -882,8 +951,15 @@ async function processPostback(job: DmJobRun<ProcessPostbackJob>): Promise<void>
         commentId: dedupeId,
         status: "SENT",
         dmSentAt: new Date(),
+        errorMessage: reveal.sent ? null : UNKNOWN_OUTCOME,
       },
-      update: { status: "SENT", dmSentAt: new Date(), errorMessage: null },
+      // An unknown earlier attempt also counts as SENT, so a read fallback
+      // does not send the reveal again.
+      update: {
+        status: "SENT",
+        dmSentAt: new Date(),
+        errorMessage: reveal.sent ? null : UNKNOWN_OUTCOME,
+      },
     });
   } catch (error) {
     await releaseWorkspaceDMReservation(automation.workspaceId, usage.periodStart);

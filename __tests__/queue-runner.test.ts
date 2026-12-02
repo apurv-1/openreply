@@ -1,6 +1,7 @@
 /**
- * The queue runner: per-id lease and done marker, DM retries with backoff,
- * and ContinueLater, against an in-memory Coordinator.
+ * The queue runner: beginJob/finishJob per id (lease, done marker, count of
+ * runs that never finished), DM retries with backoff, ContinueLater with its
+ * cursor, and dead letters, against an in-memory Coordinator.
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
@@ -16,7 +17,9 @@ const {
   mockRecordJobHeartbeat,
   mockEnqueueDm,
   mockEnqueueScheduled,
+  mockEventCreate,
 } = vi.hoisted(() => ({
+  mockEventCreate: vi.fn(),
   scopes: new Map<string, unknown>(),
   mockProcessDmJob: vi.fn(),
   mockRecordDmJobFailure: vi.fn(),
@@ -47,12 +50,20 @@ vi.mock("@/lib/jobs/run", () => ({
 vi.mock("@/lib/ops/worker-health", () => ({
   recordJobHeartbeat: mockRecordJobHeartbeat,
 }));
+vi.mock("@/lib/db/client", () => ({
+  prisma: { operationalEvent: { create: mockEventCreate } },
+}));
 vi.mock("../lib/queue/client", () => ({
   enqueueDm: mockEnqueueDm,
   enqueueScheduled: mockEnqueueScheduled,
 }));
 
-import { runQueueMessage, LEASE_MS } from "../lib/queue/runner";
+import {
+  LEASE_MS,
+  MAX_UNFINISHED_STARTS,
+  recordDeadLetter,
+  runQueueMessage,
+} from "../lib/queue/runner";
 import { ContinueLater } from "../lib/cloudflare/budget";
 
 const MINUTE = 60_000;
@@ -89,6 +100,7 @@ beforeEach(() => {
   mockRecordJobHeartbeat.mockResolvedValue(undefined);
   mockEnqueueDm.mockResolvedValue(undefined);
   mockEnqueueScheduled.mockResolvedValue(undefined);
+  mockEventCreate.mockResolvedValue({});
   vi.spyOn(console, "error").mockImplementation(() => {});
 });
 
@@ -97,23 +109,36 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+const ID = "comment_ig_1_c_1";
+const WEEK = 7 * 24 * 60 * MINUTE;
+
+/** A run that started and was killed before it reached an outcome. */
+async function killedRun(owner: string) {
+  expect(await jobs().beginJob(ID, owner, LEASE_MS, MAX_UNFINISHED_STARTS, WEEK)).toBe(
+    "started"
+  );
+  // The lease runs out; the start stays counted.
+  vi.setSystemTime(Date.now() + LEASE_MS);
+}
+
 describe("runQueueMessage", () => {
-  it("runs the job, marks it done for a week and releases the lease", async () => {
+  it("runs the job, marks it done for a week, and clears the lease and start count", async () => {
     expect(await runQueueMessage("dm", dm())).toBe("done");
 
     // attemptsMade counts the failed tries before this one.
-    expect(mockProcessDmJob).toHaveBeenCalledWith("comment_ig_1_c_1", dmJob, 0);
-    expect(jobs().put).toHaveBeenCalledWith(
-      "done:comment_ig_1_c_1",
-      "1",
-      7 * 24 * 60 * MINUTE
+    expect(mockProcessDmJob).toHaveBeenCalledWith(ID, dmJob, 0);
+    const owner = jobs().beginJob.mock.calls[0][1];
+    expect(jobs().beginJob).toHaveBeenCalledWith(
+      ID,
+      owner,
+      LEASE_MS,
+      MAX_UNFINISHED_STARTS,
+      WEEK
     );
-    expect(jobs().acquire).toHaveBeenCalledWith(
-      "lease:comment_ig_1_c_1",
-      expect.any(String),
-      LEASE_MS
-    );
-    expect(await jobs().get("lease:comment_ig_1_c_1")).toBeNull();
+    expect(jobs().finishJob).toHaveBeenCalledWith(ID, owner, WEEK);
+    expect(await jobs().get(`done:${ID}`)).toBe("1");
+    expect(await jobs().get(`lease:${ID}`)).toBeNull();
+    expect(await jobs().get(`starts:${ID}`)).toBeNull();
     expect(mockEnqueueDm).not.toHaveBeenCalled();
     expect(mockRecordJobHeartbeat).toHaveBeenCalledWith("dm");
   });
@@ -129,31 +154,82 @@ describe("runQueueMessage", () => {
 
   it("runs the same id again once the done marker expires", async () => {
     await runQueueMessage("dm", dm());
-    vi.setSystemTime(Date.now() + 7 * 24 * 60 * MINUTE + 1);
+    vi.setSystemTime(Date.now() + WEEK + 1);
 
     expect(await runQueueMessage("dm", dm())).toBe("done");
     expect(mockProcessDmJob).toHaveBeenCalledTimes(2);
   });
 
   it("sends a copy back in 5 minutes while another consumer holds the id", async () => {
-    await jobs().acquire("lease:comment_ig_1_c_1", "other-consumer", LEASE_MS);
+    await jobs().beginJob(ID, "other-consumer", LEASE_MS, MAX_UNFINISHED_STARTS, WEEK);
 
     expect(await runQueueMessage("dm", dm(2))).toBe("busy");
     expect(mockProcessDmJob).not.toHaveBeenCalled();
     expect(mockEnqueueDm).toHaveBeenCalledWith(dmJob, {
-      id: "comment_ig_1_c_1",
+      id: ID,
       attempt: 2,
       delayMs: 5 * MINUTE,
+      cursor: undefined,
     });
     // The other consumer keeps its lease.
-    expect(await jobs().get("lease:comment_ig_1_c_1")).toBe("other-consumer");
+    expect(await jobs().get(`lease:${ID}`)).toBe("other-consumer");
+    expect(jobs().finishJob).not.toHaveBeenCalled();
+  });
+
+  it("keeps a continuation's cursor when it is sent back as busy", async () => {
+    await jobs().beginJob(ID, "other-consumer", LEASE_MS, MAX_UNFINISHED_STARTS, WEEK);
+
+    expect(await runQueueMessage("dm", { ...dm(1), cursor: "acct_7" })).toBe("busy");
+    expect(mockEnqueueDm).toHaveBeenCalledWith(dmJob, {
+      id: ID,
+      attempt: 1,
+      delayMs: 5 * MINUTE,
+      cursor: "acct_7",
+    });
   });
 
   it("runs once a dead consumer's lease has run out", async () => {
-    await jobs().acquire("lease:comment_ig_1_c_1", "dead-consumer", LEASE_MS);
-    vi.setSystemTime(Date.now() + LEASE_MS);
+    await killedRun("dead-consumer");
 
     expect(await runQueueMessage("dm", dm())).toBe("done");
+  });
+
+  it("gives up on a job after 4 runs that never finished, recording it and marking it done", async () => {
+    for (let i = 0; i < MAX_UNFINISHED_STARTS; i++) await killedRun(`killed-${i}`);
+
+    expect(await runQueueMessage("dm", dm(2))).toBe("failed");
+    expect(mockProcessDmJob).not.toHaveBeenCalled();
+    expect(mockRecordDmJobFailure).toHaveBeenCalledWith(
+      ID,
+      dmJob,
+      2,
+      expect.objectContaining({ message: expect.stringContaining("4 runs that never finished") })
+    );
+    expect(mockEnqueueDm).not.toHaveBeenCalled();
+    expect(await jobs().get(`done:${ID}`)).toBe("1");
+    expect(await jobs().get(`lease:${ID}`)).toBeNull();
+
+    // A later copy is a duplicate, not another try.
+    expect(await runQueueMessage("dm", dm(2))).toBe("duplicate");
+  });
+
+  it("still runs a job after 3 runs that never finished", async () => {
+    for (let i = 0; i < MAX_UNFINISHED_STARTS - 1; i++) await killedRun(`killed-${i}`);
+
+    expect(await runQueueMessage("dm", dm())).toBe("done");
+    expect(mockProcessDmJob).toHaveBeenCalledTimes(1);
+  });
+
+  it("clears the unfinished-start count whenever a run reaches an outcome", async () => {
+    for (let i = 0; i < MAX_UNFINISHED_STARTS - 1; i++) await killedRun(`killed-${i}`);
+    mockProcessDmJob.mockRejectedValueOnce(new Error("Meta 500"));
+
+    expect(await runQueueMessage("dm", dm(1))).toBe("retry_scheduled");
+    expect(await jobs().get(`starts:${ID}`)).toBeNull();
+
+    // Three more killed runs are allowed before the job is given up on.
+    for (let i = 0; i < MAX_UNFINISHED_STARTS - 1; i++) await killedRun(`again-${i}`);
+    expect(await runQueueMessage("dm", dm(2))).toBe("done");
   });
 
   it("retries a first failure as attempt 2 after 5 minutes", async () => {
@@ -161,24 +237,28 @@ describe("runQueueMessage", () => {
 
     expect(await runQueueMessage("dm", dm(1))).toBe("retry_scheduled");
     expect(mockEnqueueDm).toHaveBeenCalledWith(dmJob, {
-      id: "comment_ig_1_c_1",
+      id: ID,
       attempt: 2,
       delayMs: 5 * MINUTE,
+      cursor: undefined,
     });
     expect(mockRecordDmJobFailure).not.toHaveBeenCalled();
-    expect(await jobs().get("done:comment_ig_1_c_1")).toBeNull();
-    expect(await jobs().get("lease:comment_ig_1_c_1")).toBeNull();
+    expect(await jobs().get(`done:${ID}`)).toBeNull();
+    expect(await jobs().get(`lease:${ID}`)).toBeNull();
+    // Unlike a ContinueLater, a failure is not finished as done.
+    expect(jobs().finishJob).toHaveBeenCalledWith(ID, expect.any(String), null);
   });
 
   it("retries a second failure as attempt 3 after 15 minutes", async () => {
     mockProcessDmJob.mockRejectedValue(new Error("Meta 500"));
 
     expect(await runQueueMessage("dm", dm(2))).toBe("retry_scheduled");
-    expect(mockProcessDmJob).toHaveBeenCalledWith("comment_ig_1_c_1", dmJob, 1);
+    expect(mockProcessDmJob).toHaveBeenCalledWith(ID, dmJob, 1);
     expect(mockEnqueueDm).toHaveBeenCalledWith(dmJob, {
-      id: "comment_ig_1_c_1",
+      id: ID,
       attempt: 3,
       delayMs: 15 * MINUTE,
+      cursor: undefined,
     });
   });
 
@@ -188,14 +268,10 @@ describe("runQueueMessage", () => {
 
     expect(await runQueueMessage("dm", dm(3))).toBe("failed");
     expect(mockEnqueueDm).not.toHaveBeenCalled();
-    expect(mockRecordDmJobFailure).toHaveBeenCalledWith(
-      "comment_ig_1_c_1",
-      dmJob,
-      3,
-      error
-    );
-    expect(await jobs().get("lease:comment_ig_1_c_1")).toBeNull();
-    expect(await jobs().get("done:comment_ig_1_c_1")).toBeNull();
+    expect(mockRecordDmJobFailure).toHaveBeenCalledWith(ID, dmJob, 3, error);
+    expect(await jobs().get(`lease:${ID}`)).toBeNull();
+    expect(await jobs().get(`done:${ID}`)).toBeNull();
+    expect(mockRecordJobHeartbeat).toHaveBeenCalledWith("dm");
   });
 
   it("wraps a thrown non-Error before recording it", async () => {
@@ -207,45 +283,43 @@ describe("runQueueMessage", () => {
     expect(recorded.message).toBe("plain string");
   });
 
-  it("sends the same attempt again at once on ContinueLater", async () => {
+  it("sends the same attempt again at once on ContinueLater, after finishing this run", async () => {
     mockProcessDmJob.mockRejectedValue(new ContinueLater("more campaigns"));
+    // The continuation can start the moment it is sent, so the lease must be
+    // free by then.
+    mockEnqueueDm.mockImplementation(async () => {
+      expect(await jobs().get(`lease:${ID}`)).toBeNull();
+    });
 
     expect(await runQueueMessage("dm", dm(2))).toBe("continued");
     expect(mockEnqueueDm).toHaveBeenCalledWith(dmJob, {
-      id: "comment_ig_1_c_1",
+      id: ID,
       attempt: 2,
       delayMs: 0,
+      cursor: undefined,
     });
+    expect(jobs().finishJob.mock.invocationCallOrder[0]).toBeLessThan(
+      mockEnqueueDm.mock.invocationCallOrder[0]
+    );
     expect(mockRecordDmJobFailure).not.toHaveBeenCalled();
-    expect(await jobs().get("done:comment_ig_1_c_1")).toBeNull();
-    // The continuation can take the lease straight away.
-    expect(await jobs().get("lease:comment_ig_1_c_1")).toBeNull();
+    expect(await jobs().get(`done:${ID}`)).toBeNull();
+    expect(await jobs().get(`starts:${ID}`)).toBeNull();
   });
 
-  it("releases the lease even when the retry cannot be sent", async () => {
+  it("frees the lease even when the retry cannot be sent", async () => {
     mockProcessDmJob.mockRejectedValue(new Error("Meta 500"));
     mockEnqueueDm.mockRejectedValue(new Error("queue down"));
 
     await expect(runQueueMessage("dm", dm(1))).rejects.toThrow("queue down");
-    expect(jobs().release).toHaveBeenCalledTimes(1);
-    expect(await jobs().get("lease:comment_ig_1_c_1")).toBeNull();
-  });
-
-  it("releases the lease with the owner it acquired with", async () => {
-    await runQueueMessage("dm", dm());
-    const owner = jobs().acquire.mock.calls[0][1];
-    expect(jobs().release).toHaveBeenCalledWith("lease:comment_ig_1_c_1", owner);
+    expect(await jobs().get(`lease:${ID}`)).toBeNull();
   });
 
   it("counts a finished job as done when its done marker cannot be written", async () => {
-    mockProcessDmJob.mockResolvedValue(undefined);
-    vi.spyOn(jobs(), "put").mockRejectedValue(new Error("coordinator down"));
-    vi.spyOn(console, "error").mockImplementation(() => {});
+    jobs().finishJob.mockRejectedValueOnce(new Error("coordinator down"));
 
     expect(await runQueueMessage("dm", dm())).toBe("done");
     expect(mockEnqueueDm).not.toHaveBeenCalled();
     expect(mockRecordDmJobFailure).not.toHaveBeenCalled();
-    expect(await jobs().get("lease:comment_ig_1_c_1")).toBeNull();
   });
 
   it("still answers when the heartbeat cannot be written", async () => {
@@ -256,15 +330,13 @@ describe("runQueueMessage", () => {
   it("keeps the dm and jobs queues in separate scopes", async () => {
     await runQueueMessage("dm", dm());
     const scheduled: QueueEnvelope<ScheduledJob> = {
-      id: "comment_ig_1_c_1",
+      id: ID,
       attempt: 1,
       job: { name: "refresh-tokens" },
     };
 
     expect(await runQueueMessage("jobs", scheduled)).toBe("done");
-    expect(mockRunScheduledJob).toHaveBeenCalledWith("comment_ig_1_c_1", {
-      name: "refresh-tokens",
-    });
+    expect(mockRunScheduledJob).toHaveBeenCalledWith(ID, { name: "refresh-tokens" }, undefined);
   });
 
   it("tries a scheduled job once and records its failure", async () => {
@@ -286,23 +358,106 @@ describe("runQueueMessage", () => {
     expect(await jobs("jobs").get("lease:refresh-tokens:2026-11-22T10")).toBeNull();
   });
 
-  it("continues a scheduled job on the jobs queue", async () => {
-    mockRunScheduledJob.mockRejectedValue(new ContinueLater("budget"));
+  it("passes the continuation cursor through to the next run", async () => {
+    mockRunScheduledJob.mockRejectedValueOnce(new ContinueLater("budget", "acct_17"));
     const scheduled: QueueEnvelope<ScheduledJob> = {
-      id: "sweep_1",
+      id: "refresh-tokens:2026-11-22T05",
       attempt: 1,
-      job: {
-        name: "youtube-campaign",
-        data: { automationId: "a_1", sweepId: "s_1", sweptAt: "2026-11-22T10:00:00.000Z" },
-      },
+      job: { name: "refresh-tokens" },
+      cursor: "acct_09",
     };
 
     expect(await runQueueMessage("jobs", scheduled)).toBe("continued");
-    expect(mockEnqueueScheduled).toHaveBeenCalledWith(scheduled.job, {
-      id: "sweep_1",
-      attempt: 1,
-      delayMs: 0,
-    });
+    // This run resumed from the cursor it was sent with...
+    expect(mockRunScheduledJob).toHaveBeenCalledWith(
+      "refresh-tokens:2026-11-22T05",
+      { name: "refresh-tokens" },
+      "acct_09"
+    );
+    // ...and the next one resumes after the last item this run finished.
+    expect(mockEnqueueScheduled).toHaveBeenCalledWith(
+      { name: "refresh-tokens" },
+      { id: "refresh-tokens:2026-11-22T05", attempt: 1, delayMs: 0, cursor: "acct_17" }
+    );
     expect(mockEnqueueDm).not.toHaveBeenCalled();
+
+    // The continuation runs; the id is not yet done.
+    expect(
+      await runQueueMessage("jobs", { ...scheduled, cursor: "acct_17" })
+    ).toBe("done");
+    expect(mockRunScheduledJob).toHaveBeenLastCalledWith(
+      "refresh-tokens:2026-11-22T05",
+      { name: "refresh-tokens" },
+      "acct_17"
+    );
+  });
+
+  it("records a scheduled job given up on after 4 unfinished runs", async () => {
+    const scheduled: QueueEnvelope<ScheduledJob> = {
+      id: "snapshot-followers:2026-11-22T07",
+      attempt: 1,
+      job: { name: "snapshot-followers" },
+    };
+    for (let i = 0; i < MAX_UNFINISHED_STARTS; i++) {
+      await jobs("jobs").beginJob(scheduled.id, `k${i}`, LEASE_MS, MAX_UNFINISHED_STARTS, WEEK);
+      vi.setSystemTime(Date.now() + LEASE_MS);
+    }
+
+    expect(await runQueueMessage("jobs", scheduled)).toBe("failed");
+    expect(mockRunScheduledJob).not.toHaveBeenCalled();
+    expect(mockRecordScheduledJobFailure).toHaveBeenCalledWith(
+      scheduled.id,
+      scheduled.job,
+      expect.any(Error)
+    );
+  });
+});
+
+describe("recordDeadLetter", () => {
+  it("records a dropped DM message with its ids, not its content", async () => {
+    await recordDeadLetter(dm(3));
+
+    expect(mockEventCreate).toHaveBeenCalledWith({
+      data: {
+        source: "WORKER",
+        level: "ERROR",
+        message: `Queue message ${ID} was dropped after a day of failed deliveries`,
+        payload: {
+          jobId: ID,
+          job: "process-comment",
+          attempt: 3,
+          instagramAccountId: "ig_1",
+          commentId: "c_1",
+          automationId: null,
+        },
+      },
+    });
+    // The comment text stays out of the event.
+    expect(JSON.stringify(mockEventCreate.mock.calls[0][0])).not.toContain("LINK");
+  });
+
+  it("records a dropped scheduled job, with or without data", async () => {
+    await recordDeadLetter({
+      id: "youtube-campaign:s1:auto_1",
+      attempt: 1,
+      job: {
+        name: "youtube-campaign",
+        data: { automationId: "auto_1", sweepId: "s1", sweptAt: "2026-11-22T10:00:00.000Z" },
+      },
+    });
+    await recordDeadLetter({ id: "refresh-tokens:x", attempt: 1, job: { name: "refresh-tokens" } });
+
+    expect(mockEventCreate.mock.calls[0][0].data.payload).toEqual({
+      jobId: "youtube-campaign:s1:auto_1",
+      job: "youtube-campaign",
+      attempt: 1,
+      instagramAccountId: null,
+      commentId: null,
+      automationId: "auto_1",
+    });
+    expect(mockEventCreate.mock.calls[1][0].data.payload).toMatchObject({
+      job: "refresh-tokens",
+      automationId: null,
+    });
   });
 });

@@ -124,6 +124,12 @@ export class Coordinator extends DurableObject {
     return this.read(key, Date.now());
   }
 
+  /** Several values at once, null for each absent or expired key. One request. */
+  getMany(keys: string[]): (string | null)[] {
+    const now = Date.now();
+    return keys.map((key) => this.read(key, now));
+  }
+
   /** Returns the value and deletes it, so it can be used once. */
   take(key: string): string | null {
     const value = this.read(key, Date.now());
@@ -146,6 +152,45 @@ export class Coordinator extends DurableObject {
     if (holder !== null && holder !== owner) return false;
     this.write(lock, owner, leaseMs, now);
     return true;
+  }
+
+  /**
+   * Starts queue job `id` for `owner`, as one step (lib/queue/runner.ts):
+   * - "duplicate" when the job already succeeded;
+   * - "busy" while another consumer holds its lease;
+   * - "exhausted" when it has started `maxStarts` times without finishing,
+   *   which means each run was killed; the lease is taken so the caller can
+   *   record that and finish the job;
+   * - "started" otherwise, with the lease taken and the start counted.
+   */
+  beginJob(
+    id: string,
+    owner: string,
+    leaseMs: number,
+    maxStarts: number,
+    startsTtlMs: number
+  ): "duplicate" | "busy" | "exhausted" | "started" {
+    const now = Date.now();
+    if (this.read(`done:${id}`, now) !== null) return "duplicate";
+    const holder = this.read(`lease:${id}`, now);
+    if (holder !== null && holder !== owner) return "busy";
+    this.write(`lease:${id}`, owner, leaseMs, now);
+    const starts = Number(this.read(`starts:${id}`, now)) || 0;
+    if (starts >= maxStarts) return "exhausted";
+    this.write(`starts:${id}`, String(starts + 1), startsTtlMs, now);
+    return "started";
+  }
+
+  /**
+   * Ends a run of job `id` that reached an outcome: clears its unfinished
+   * start count and its lease, and with `doneTtlMs` marks it done so it never
+   * runs again.
+   */
+  finishJob(id: string, owner: string, doneTtlMs: number | null): void {
+    const now = Date.now();
+    if (doneTtlMs !== null) this.write(`done:${id}`, "1", doneTtlMs, now);
+    this.remove(`starts:${id}`);
+    if (this.read(`lease:${id}`, now) === owner) this.remove(`lease:${id}`);
   }
 
   /** Releases the lock if `owner` still holds it. */

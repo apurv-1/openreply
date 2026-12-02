@@ -32,9 +32,18 @@ export interface CoordinatorStub {
   put(key: string, value: string, ttlMs: number): Promise<void>;
   putIfAbsent(key: string, value: string, ttlMs: number): Promise<boolean>;
   get(key: string): Promise<string | null>;
+  getMany(keys: string[]): Promise<(string | null)[]>;
   take(key: string): Promise<string | null>;
   delete(key: string): Promise<void>;
   acquire(lock: string, owner: string, leaseMs: number): Promise<boolean>;
+  beginJob(
+    id: string,
+    owner: string,
+    leaseMs: number,
+    maxStarts: number,
+    startsTtlMs: number
+  ): Promise<"duplicate" | "busy" | "exhausted" | "started">;
+  finishJob(id: string, owner: string, doneTtlMs: number | null): Promise<void>;
   release(lock: string, owner: string): Promise<void>;
 }
 

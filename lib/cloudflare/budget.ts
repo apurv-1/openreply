@@ -33,9 +33,15 @@ export function hasBudgetFor(needed: number): boolean {
 /**
  * Thrown by a job that stopped early to stay inside the budget. The job runner
  * sends the same job again at once, without counting it as a failed attempt.
+ * `cursor` is handed to the continuation so it resumes after the last item
+ * done; a job that throws this must have finished at least one item since it
+ * started or since its cursor, so every continuation makes progress.
  */
 export class ContinueLater extends Error {
-  constructor(reason: string) {
+  constructor(
+    reason: string,
+    readonly cursor?: string
+  ) {
     super(`Continuing in a new invocation: ${reason}`);
     this.name = "ContinueLater";
   }

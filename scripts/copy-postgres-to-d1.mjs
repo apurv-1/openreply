@@ -259,7 +259,13 @@ function main() {
   expected[POLL_STATE_TABLE] = pollState.length;
   rowsWritten += pollState.length;
   console.log(`${POLL_STATE_TABLE}: ${pollState.length} rows (from Redis)`);
-  console.log(`Estimated D1 rows written, before deletes: ${rowsWritten}`);
+  // Emptying D1 first also counts: each deleted row and its index entries.
+  const present = d1Counts([POLL_STATE_TABLE, ...TABLES]);
+  for (const [table, count] of Object.entries(present)) {
+    const indexes = schema.get(table)?.indexes ?? 0;
+    rowsWritten += Number(count) * (1 + indexes);
+  }
+  console.log(`Estimated D1 rows written, deletes included: ${rowsWritten}`);
 
   if (!EXECUTE) {
     console.log("Dry run. Pass --execute to replace the data in D1.");
@@ -273,15 +279,33 @@ function main() {
 
   const dir = mkdtempSync(join(tmpdir(), "openreply-d1-copy-"));
   const file = join(dir, "copy.sql");
+  const removeFile = () => rmSync(dir, { recursive: true, force: true });
+  // The file holds tokens and emails: remove it on Ctrl-C too, which skips
+  // the finally block below.
+  const onSignal = () => {
+    removeFile();
+    process.exit(130);
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
   try {
     writeFileSync(file, statements.join("\n") + "\n", { mode: 0o600 });
-    run(
-      "npx",
-      ["wrangler", "d1", "execute", D1_DATABASE, "--remote", "--yes", "--file", file],
-      { stdio: ["ignore", "ignore", "inherit"] }
-    );
+    try {
+      // wrangler's output is not shown: an error message can quote the SQL.
+      run(
+        "npx",
+        ["wrangler", "d1", "execute", D1_DATABASE, "--remote", "--yes", "--file", file],
+        { stdio: ["ignore", "ignore", "ignore"] }
+      );
+    } catch (error) {
+      throw new Error(
+        `wrangler d1 execute failed (exit ${error.status ?? "unknown"}). D1 may be partly written: run the copy again before switching over.`
+      );
+    }
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    removeFile();
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
   }
 
   const actual = d1Counts(Object.keys(expected));

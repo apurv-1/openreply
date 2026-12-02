@@ -39,11 +39,11 @@ export interface WorkerHealth {
 }
 
 export async function getWorkerHealth(): Promise<WorkerHealth> {
-  const ops = coordinator(OPS_SCOPE);
-  const [cron, dm, jobs] = await Promise.all([
-    ops.get(heartbeatKey("cron")),
-    ops.get(heartbeatKey("dm")),
-    ops.get(heartbeatKey("jobs")),
+  // One request, because each Durable Object request counts against a daily cap.
+  const [cron, dm, jobs] = await coordinator(OPS_SCOPE).getMany([
+    heartbeatKey("cron"),
+    heartbeatKey("dm"),
+    heartbeatKey("jobs"),
   ]);
   const ageMs = cron ? Date.now() - Date.parse(cron) : null;
   return {

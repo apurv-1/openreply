@@ -12,7 +12,7 @@ import {
   parseReadEvents,
 } from "../lib/meta/webhook";
 import { createHmac } from "crypto";
-import { resetCoordinators } from "./helpers/fake-coordinator";
+import { installEdgeCache, removeEdgeCache } from "./helpers/fake-edge-cache";
 
 const { mockOperationalEventCreate, mockPrisma, mockEnqueueDmBatch } = vi.hoisted(
   () => {
@@ -33,11 +33,6 @@ const { mockOperationalEventCreate, mockPrisma, mockEnqueueDmBatch } = vi.hoiste
 vi.mock("@/lib/db/client", () => ({ prisma: mockPrisma }));
 
 vi.mock("@/lib/queue/client", () => ({ enqueueDmBatch: mockEnqueueDmBatch }));
-
-// The real firstInWindow runs against an in-memory Coordinator.
-vi.mock("@/lib/cloudflare/env", async () =>
-  (await import("./helpers/fake-coordinator")).fakeEnvModule()
-);
 
 vi.mock("@/app/generated/prisma/client", () => ({ Prisma: {} }));
 
@@ -399,7 +394,8 @@ describe("parseReadEvents", () => {
 
 describe("POST /api/webhook with an invalid signature", () => {
   beforeEach(() => {
-    resetCoordinators();
+    // The real firstAtEdge runs against an in-memory Cache API.
+    installEdgeCache();
     mockOperationalEventCreate.mockReset();
     mockOperationalEventCreate.mockResolvedValue({});
     // Pin the clock so the 50 requests cannot straddle a window boundary.
@@ -409,6 +405,7 @@ describe("POST /api/webhook with an invalid signature", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    removeEdgeCache();
   });
 
   it("logs one OperationalEvent for 50 unsigned POSTs in one window", async () => {
@@ -426,6 +423,17 @@ describe("POST /api/webhook with an invalid signature", () => {
     expect(mockOperationalEventCreate.mock.calls[0][0].data.message).toMatch(
       /first in this 10-minute window/
     );
+  });
+
+  it("logs again in the next 10-minute window", async () => {
+    const unsigned = () =>
+      POST(new NextRequest("http://web:3000/api/webhook", { method: "POST", body: "{}" }));
+    await unsigned();
+    await unsigned();
+    vi.setSystemTime(new Date("2026-11-22T10:10:00Z"));
+    await unsigned();
+
+    expect(mockOperationalEventCreate).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -446,10 +454,17 @@ describe("POST /api/webhook with a valid signature", () => {
     mockPrisma.webhookEvent.create.mockResolvedValue({ id: "wh_1" });
     mockPrisma.webhookEvent.update.mockResolvedValue({});
     mockPrisma.instagramAccount.findUnique.mockResolvedValue({ workspaceId: "ws_1" });
+    const opening = (commenterId: string, automationId: string, instagramId = "ig_1") => ({
+      commenterId,
+      automation: { id: automationId, instagramAccount: { instagramId } },
+    });
     mockPrisma.dmLog.findMany.mockResolvedValue([
-      { automation: { id: "auto_1" } },
+      opening("u_4", "auto_1"),
       // A second opening DM for the same campaign schedules one fallback only.
-      { automation: { id: "auto_1" } },
+      opening("u_4", "auto_1"),
+      // Someone else's opening DM, and one on another account.
+      opening("u_9", "auto_2"),
+      opening("u_4", "auto_3", "ig_other"),
     ]);
     mockEnqueueDmBatch.mockResolvedValue(undefined);
   });
@@ -551,6 +566,56 @@ describe("POST /api/webhook with a valid signature", () => {
         options: { id: "read_fallback_ig_1_u_4_auto_1", delayMs: 300_000 },
       },
     ]);
+  });
+
+  it("looks up the opening DMs of every read event in one query, matched in code", async () => {
+    const reads = {
+      object: "instagram",
+      entry: [
+        {
+          id: "ig_1",
+          time: 1,
+          messaging: [
+            { sender: { id: "u_4" }, recipient: { id: "ig_1" }, read: { watermark: 1 } },
+            { sender: { id: "u_9" }, recipient: { id: "ig_1" }, read: { watermark: 1 } },
+            // The same reader again in this delivery schedules nothing new.
+            { sender: { id: "u_4" }, recipient: { id: "ig_1" }, read: { watermark: 2 } },
+          ],
+        },
+      ],
+    };
+
+    expect((await POST(signedRequest(reads))).status).toBe(200);
+
+    expect(mockPrisma.dmLog.findMany).toHaveBeenCalledTimes(1);
+    expect(mockPrisma.dmLog.findMany).toHaveBeenCalledWith({
+      where: {
+        commenterId: { in: ["u_4", "u_9"] },
+        status: "SENT",
+        automation: {
+          isActive: true,
+          openingDmEnabled: true,
+          instagramAccount: { instagramId: { in: ["ig_1"] } },
+        },
+      },
+      select: {
+        commenterId: true,
+        automation: {
+          select: { id: true, instagramAccount: { select: { instagramId: true } } },
+        },
+      },
+    });
+    const ids = mockEnqueueDmBatch.mock.calls[0][0].map(
+      (item: { options: { id: string } }) => item.options.id
+    );
+    // auto_3 is on another account, so u_4 reading on ig_1 does not schedule it.
+    expect(ids).toEqual(["read_fallback_ig_1_u_4_auto_1", "read_fallback_ig_1_u_9_auto_2"]);
+  });
+
+  it("skips the opening-DM query when the delivery has no read events", async () => {
+    await POST(signedRequest({ object: "instagram", entry: [] }));
+    expect(mockPrisma.dmLog.findMany).not.toHaveBeenCalled();
+    expect(mockEnqueueDmBatch).toHaveBeenCalledWith([]);
   });
 
   it("marks the event PROCESSED with the account's workspace after enqueueing", async () => {

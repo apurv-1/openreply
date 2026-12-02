@@ -2,8 +2,7 @@
  * GET /api/youtube/connect
  *
  * Starts connecting a YouTube channel. Google sends the browser back to
- * GOOGLE_REDIRECT_URI, which is a loopback address on the machine that runs
- * openreply, so this button only works from a browser on that machine.
+ * GOOGLE_REDIRECT_URI (lib/youtube/oauth.ts).
  */
 
 import { NextResponse } from "next/server";
