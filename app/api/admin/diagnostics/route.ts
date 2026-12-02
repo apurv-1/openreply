@@ -1,10 +1,7 @@
 import { NextResponse } from "next/server";
 import { getCurrentWorkspaceId } from "@/lib/auth";
 import { prisma } from "@/lib/db/client";
-import { getDMQueue } from "@/lib/queue/client";
 import { getWorkerAlerts, getWorkerHealth } from "@/lib/ops/worker-health";
-
-export const runtime = "nodejs";
 
 export async function GET() {
   const workspaceId = await getCurrentWorkspaceId();
@@ -16,7 +13,6 @@ export async function GET() {
   }
 
   const [
-    queueCounts,
     workerHealth,
     workerAlerts,
     webhookFailures,
@@ -24,7 +20,6 @@ export async function GET() {
     tokenRefreshFailures,
     operationalEvents,
   ] = await Promise.all([
-    getDMQueue().getJobCounts("waiting", "active", "delayed", "failed"),
     getWorkerHealth(),
     getWorkerAlerts(10),
     prisma.webhookEvent.findMany({
@@ -94,7 +89,6 @@ export async function GET() {
   return NextResponse.json({
     success: true,
     data: {
-      queueCounts,
       workerHealth,
       workerAlerts,
       webhookFailures,

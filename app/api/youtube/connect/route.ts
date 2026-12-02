@@ -2,8 +2,7 @@
  * GET /api/youtube/connect
  *
  * Starts connecting a YouTube channel. Google sends the browser back to
- * GOOGLE_REDIRECT_URI, which is a loopback address on the machine that runs
- * openreply, so this button only works from a browser on that machine.
+ * GOOGLE_REDIRECT_URI (lib/youtube/oauth.ts).
  */
 
 import { NextResponse } from "next/server";
@@ -13,11 +12,12 @@ import {
 } from "@/lib/workspace-access";
 import { getBaseUrl, getMissingYouTubeOAuthEnv } from "@/lib/env";
 import { createOAuthState } from "@/lib/meta/oauth";
-import { getRedisConnection } from "@/lib/queue/client";
+import { coordinator } from "@/lib/cloudflare/coordinator";
 import {
   buildAuthUrl,
   createPkcePair,
   VERIFIER_TTL_SECONDS,
+  OAUTH_SCOPE,
   verifierKey,
 } from "@/lib/youtube/oauth";
 
@@ -43,11 +43,10 @@ export async function GET() {
 
   const state = createOAuthState(context.workspaceId);
   const { verifier, challenge } = createPkcePair();
-  await getRedisConnection().set(
+  await coordinator(OAUTH_SCOPE).put(
     verifierKey(state),
     verifier,
-    "EX",
-    VERIFIER_TTL_SECONDS
+    VERIFIER_TTL_SECONDS * 1000
   );
 
   return NextResponse.redirect(buildAuthUrl(state, challenge));

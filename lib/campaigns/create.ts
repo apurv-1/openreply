@@ -10,11 +10,10 @@
 import type { z } from "zod";
 import type {
   Automation,
-  Prisma,
   PrismaClient,
   TrackedLink,
 } from "@/app/generated/prisma/client";
-import { lockForTransaction } from "@/lib/db/advisory-lock";
+import { coordinator, withLock } from "@/lib/cloudflare/coordinator";
 import { prisma } from "@/lib/db/client";
 import { generateReportShareSlug } from "@/lib/reports/share";
 import { generateTrackedLinkSlug } from "@/lib/tracking/server";
@@ -25,7 +24,19 @@ import type {
   createAutomationSchema,
 } from "./schema";
 
-type Db = PrismaClient | Prisma.TransactionClient;
+type Db = PrismaClient;
+
+const CREATE_SCOPE = "campaign-create";
+// The publisher retries within minutes. Short, so a marker whose delete
+// failed cannot later switch on a campaign someone paused.
+const UNFINISHED_TTL_MS = 60 * 60 * 1000;
+// createdAt and updatedAt are both stamped by the create; any later update
+// moves updatedAt well past this.
+const UNTOUCHED_MS = 1000;
+
+function unfinishedCreateMarker(automationId: string): string {
+  return `unfinished:${automationId}`;
+}
 
 export type CreateAutomationInput = z.output<typeof createAutomationSchema>;
 
@@ -84,7 +95,13 @@ export async function createInstagramCampaign(
     .map((m) => m.trim())
     .filter(Boolean);
 
-  return db.automation.create({
+  // D1 runs a nested create as separate statements with no rollback, so a
+  // failure halfway would leave a live campaign whose DMs have no link. The
+  // campaign is created switched off, its links are added, and only then is
+  // it switched on. An interrupted create leaves an inactive campaign, which
+  // sends nothing, shows as paused in the dashboard, and is finished by the
+  // publisher's retry.
+  const created = await db.automation.create({
     data: {
       name: input.name,
       goal: input.goal,
@@ -118,19 +135,35 @@ export async function createInstagramCampaign(
       publicReplyMessage: input.publicReplyEnabled
         ? publicReplyList[0] ?? input.publicReplyMessage ?? null
         : null,
-      isActive: input.isActive,
+      replyContext: input.replyContext ?? null,
+      // Off until its links exist; switched on below. See the note above.
+      isActive: false,
       wholeWordMatch: input.wholeWordMatch,
       workspaceId,
       instagramAccountId,
       reportShareSlug: generateReportShareSlug(),
-      ...(linkCreates.length > 0
-        ? { trackedLinks: { create: linkCreates } }
-        : {}),
-    },
-    include: {
-      trackedLinks: true,
     },
   });
+
+  // Marks the create as unfinished until the campaign is switched on, so a
+  // publisher retry can finish it (finishInterruptedCreate) without ever
+  // switching on a campaign someone paused.
+  const marker = unfinishedCreateMarker(created.id);
+  if (input.isActive) await coordinator(CREATE_SCOPE).put(marker, "1", UNFINISHED_TTL_MS);
+  if (linkCreates.length > 0) {
+    await db.trackedLink.createMany({
+      data: linkCreates.map((link) => ({ ...link, automationId: created.id })),
+    });
+  }
+  const automation = input.isActive
+    ? await db.automation.update({ where: { id: created.id }, data: { isActive: true } })
+    : created;
+  if (input.isActive) await coordinator(CREATE_SCOPE).delete(marker).catch(() => {});
+  const trackedLinks = await db.trackedLink.findMany({
+    where: { automationId: created.id },
+    orderBy: { createdAt: "asc" },
+  });
+  return { ...automation, trackedLinks };
 }
 
 /**
@@ -144,7 +177,13 @@ export async function createYouTubeCampaign(
     youtubeChannelId: string;
     input: Pick<
       V1YouTubeCampaignInput,
-      "name" | "postId" | "postUrl" | "keywords" | "matchAnyWord" | "publicReplies"
+            | "name"
+      | "postId"
+      | "postUrl"
+      | "keywords"
+      | "matchAnyWord"
+      | "publicReplies"
+      | "replyContext"
     >;
   }
 ): Promise<Automation> {
@@ -164,13 +203,27 @@ export async function createYouTubeCampaign(
       wholeWordMatch: true,
       dmMessage: null,
       publicReplyEnabled: true,
-      publicReplyMessages: input.publicReplies,
-      publicReplyMessage: input.publicReplies[0] ?? null,
+      publicReplyMessages: input.publicReplies ?? [],
+      publicReplyMessage: input.publicReplies?.[0] ?? null,
+      replyContext: input.replyContext ?? null,
       isActive: true,
       // Reports show DM metrics, so a YouTube campaign has none to share.
       reportShareEnabled: false,
       reportShareSlug: generateReportShareSlug(),
     },
+  });
+}
+
+/** Stores a newer replyContext on an existing campaign. */
+async function syncReplyContext(
+  db: Db,
+  automation: Automation,
+  replyContext: string | undefined
+): Promise<Automation> {
+  if (!replyContext || replyContext === automation.replyContext) return automation;
+  return db.automation.update({
+    where: { id: automation.id },
+    data: { replyContext },
   });
 }
 
@@ -193,9 +246,12 @@ export function v1ToInstagramInput(
     openingDmMessage: body.openingDm?.message,
     openingDmButtonLabel: body.openingDm?.button,
     requireFollow: body.requireFollow,
+    followPromptMessage: body.followPrompt?.message,
+    followPromptButtonLabel: body.followPrompt?.button,
     followUpEnabled: false,
     publicReplyEnabled: true,
-    publicReplyMessages: body.publicReplies,
+    publicReplyMessages: body.publicReplies ?? [],
+    replyContext: body.replyContext,
     isActive: true,
     wholeWordMatch: true,
   };
@@ -203,15 +259,18 @@ export function v1ToInstagramInput(
 
 /**
  * Returns the campaign on this account and post, creating it first if there is
- * none. Calls for the same account and post are serialised by an advisory lock,
- * so a retried request never creates a second campaign.
+ * none. Calls for the same account and post are serialised by a lock in the
+ * Coordinator (lib/cloudflare/coordinator.ts), so a retried request never
+ * creates a second campaign.
  *
  * There is deliberately no unique index on (account, post): the dashboard's
  * "Duplicate" action creates a paused copy on the same post on purpose. When
  * several campaigns exist, the oldest one is returned.
  *
  * An existing campaign is returned as it is, even if the body differs. The
- * request only seeds the campaign; later edits happen in the dashboard.
+ * request only seeds the campaign; later edits happen in the dashboard. The
+ * one exception is replyContext: the publisher owns what the post says, so a
+ * request that sends one replaces the stored context.
  */
 export async function createOrGetPostCampaign(args: {
   workspaceId: string;
@@ -221,20 +280,20 @@ export async function createOrGetPostCampaign(args: {
 }): Promise<{ automation: Automation; created: boolean; warnings: string[] }> {
   const { workspaceId, accountDbId, body } = args;
 
-  return prisma.$transaction(async (tx) => {
-    await lockForTransaction(
-      tx,
-      `campaign:${body.platform}:${accountDbId}:${body.postId}`
-    );
+  const lock = `campaign:${body.platform}:${accountDbId}:${body.postId}`;
+  return withLock(lock, "create", async () => {
 
     if (body.platform === "youtube") {
-      const existing = await tx.automation.findFirst({
+      const existing = await prisma.automation.findFirst({
         where: { youtubeChannelId: accountDbId, postId: body.postId },
         orderBy: { createdAt: "asc" },
       });
       // YouTube has no any-post or next-reel campaigns, so nothing can overlap.
-      if (existing) return { automation: existing, created: false, warnings: [] };
-      const automation = await createYouTubeCampaign(tx, {
+      if (existing) {
+        const automation = await syncReplyContext(prisma, existing, body.replyContext);
+        return { automation, created: false, warnings: [] };
+      }
+      const automation = await createYouTubeCampaign(prisma, {
         workspaceId,
         youtubeChannelId: accountDbId,
         input: body,
@@ -242,22 +301,69 @@ export async function createOrGetPostCampaign(args: {
       return { automation, created: true, warnings: [] };
     }
 
-    const existing = await tx.automation.findFirst({
+    const existing = await prisma.automation.findFirst({
       where: { instagramAccountId: accountDbId, postId: body.postId },
       orderBy: { createdAt: "asc" },
     });
 
-    const automation =
-      existing ??
-      (await createInstagramCampaign(tx, {
+    const automation = existing
+      ? await syncReplyContext(
+          prisma,
+          await finishInterruptedCreate(existing, workspaceId, body),
+          body.replyContext
+        )
+      : await createInstagramCampaign(prisma, {
         workspaceId,
         instagramAccountId: accountDbId,
         input: v1ToInstagramInput(body),
-      }));
+      });
 
-    const warnings = await overlapWarnings(tx, accountDbId, automation.id);
+    const warnings = await overlapWarnings(prisma, accountDbId, automation.id);
     return { automation, created: !existing, warnings };
   });
+}
+
+/**
+ * Completes a campaign whose create was cut off between its row and the step
+ * that switches it on (createInstagramCampaign). Only a campaign that still
+ * carries the unfinished-create marker, and whose row nobody has updated since
+ * the create, is touched: its link is added if the
+ * request has one and none exists, and it is switched on. A campaign paused
+ * by hand, or created paused, has no marker and is returned as it is.
+ */
+async function finishInterruptedCreate(
+  existing: Automation,
+  workspaceId: string,
+  body: V1InstagramCampaignInput
+): Promise<Automation> {
+  if (existing.isActive) return existing;
+  // Untouched since its create: pausing a campaign by hand updates the row, so
+  // a paused campaign never passes this, whatever became of the marker.
+  if (existing.updatedAt.getTime() - existing.createdAt.getTime() > UNTOUCHED_MS) {
+    return existing;
+  }
+  const marker = unfinishedCreateMarker(existing.id);
+  if ((await coordinator(CREATE_SCOPE).get(marker)) === null) return existing;
+  if (body.linkUrl) {
+    const links = await prisma.trackedLink.count({ where: { automationId: existing.id } });
+    if (links === 0) {
+      await prisma.trackedLink.create({
+        data: {
+          workspaceId,
+          automationId: existing.id,
+          slug: generateTrackedLinkSlug(),
+          label: "Primary campaign link",
+          destinationUrl: body.linkUrl,
+        },
+      });
+    }
+  }
+  const finished = await prisma.automation.update({
+    where: { id: existing.id },
+    data: { isActive: true },
+  });
+  await coordinator(CREATE_SCOPE).delete(marker).catch(() => {});
+  return finished;
 }
 
 /**
@@ -265,11 +371,11 @@ export async function createOrGetPostCampaign(args: {
  * post's comments. Warnings never block creation.
  */
 async function overlapWarnings(
-  tx: Prisma.TransactionClient,
+  db: Db,
   instagramAccountId: string,
   automationId: string
 ): Promise<string[]> {
-  const others = await tx.automation.findMany({
+  const others = await db.automation.findMany({
     where: {
       instagramAccountId,
       isActive: true,

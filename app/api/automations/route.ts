@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { stringList } from "@/lib/db/json";
 import type { z } from "zod";
 import type { Automation, Prisma } from "@/app/generated/prisma/client";
 import { getCurrentWorkspaceId } from "@/lib/auth";
@@ -470,6 +471,7 @@ const YOUTUBE_EDITABLE_FIELDS = new Set([
   "matchAnyWord",
   "wholeWordMatch",
   "publicReplyMessages",
+  "replyContext",
 ]);
 
 async function updateYouTubeCampaign(
@@ -495,12 +497,13 @@ async function updateYouTubeCampaign(
     keywords: input.keywords,
     matchAnyWord: input.matchAnyWord,
     wholeWordMatch: input.wholeWordMatch,
+    replyContext: input.replyContext,
   };
   if (input.matchAnyWord === true) data.keywords = [];
 
   const matchAnyWord = input.matchAnyWord ?? existing.matchAnyWord;
   const keywords =
-    input.matchAnyWord === true ? [] : input.keywords ?? existing.keywords;
+    input.matchAnyWord === true ? [] : input.keywords ?? stringList(existing.keywords);
   if (!matchAnyWord && keywords.length === 0) {
     return NextResponse.json(
       { success: false, error: "Add at least one keyword, or match any word" },
@@ -513,9 +516,14 @@ async function updateYouTubeCampaign(
     const list = [
       ...new Set(input.publicReplyMessages.map((m) => m.trim()).filter(Boolean)),
     ];
-    if (list.length === 0) {
+    const replyContext =
+      input.replyContext !== undefined ? input.replyContext : existing.replyContext;
+    if (list.length === 0 && !replyContext) {
       return NextResponse.json(
-        { success: false, error: "A YouTube campaign needs at least one reply" },
+        {
+          success: false,
+          error: "A YouTube campaign needs a reply context or at least one reply",
+        },
         { status: 400 }
       );
     }

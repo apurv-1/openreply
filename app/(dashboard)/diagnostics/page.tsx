@@ -4,16 +4,11 @@ import { useEffect, useState } from "react";
 import StatusBadge from "@/components/status-badge";
 
 interface DiagnosticsData {
-  queueCounts: Record<string, number>;
   workerHealth: {
     healthy: boolean;
     ageMs: number | null;
-    heartbeat: {
-      checkedAt: string;
-      hostname?: string;
-      pid: number;
-      startedAt?: string;
-    } | null;
+    heartbeat: { checkedAt: string } | null;
+    lastRuns: Record<"cron" | "dm" | "jobs", string | null>;
   };
   workerAlerts: Array<{
     level: string;
@@ -152,17 +147,22 @@ export default function DiagnosticsPage() {
           </p>
           <p className="mt-2 text-xs text-muted">
             {workerAgeSeconds == null
-              ? "No heartbeat found"
-              : `Last heartbeat ${workerAgeSeconds}s ago`}
+              ? "No cron tick recorded"
+              : `Last cron tick ${workerAgeSeconds}s ago`}
           </p>
         </div>
-        {["waiting", "active", "delayed", "failed"].map((key) => (
+        {(
+          [
+            ["dm", "Last DM job"],
+            ["jobs", "Last scheduled job"],
+          ] as const
+        ).map(([key, label]) => (
           <div key={key} className="panel rounded p-5">
-            <p className="text-xs font-semibold uppercase text-muted">
-              Queue {key}
-            </p>
-            <p className="mt-3 text-2xl font-bold text-foreground">
-              {data?.queueCounts[key] ?? 0}
+            <p className="text-xs font-semibold uppercase text-muted">{label}</p>
+            <p className="mt-3 text-sm font-semibold text-foreground">
+              {data?.workerHealth.lastRuns[key]
+                ? formatDate(data.workerHealth.lastRuns[key])
+                : "None yet"}
             </p>
           </div>
         ))}

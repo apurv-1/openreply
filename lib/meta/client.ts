@@ -429,54 +429,6 @@ export async function getMediaComments(
   return data.data;
 }
 
-/**
- * Recent comments on a media, newest first, each with its replies so the caller
- * can tell whether the account owner has already responded. Pagination stops as
- * soon as it reaches comments older than `sinceMs` (or the `max` ceiling), so a
- * viral post's entire back-catalogue is never pulled — only what is recent
- * enough to still act on. This is what the polling reconciler reads.
- *
- * Note: comments hidden by Instagram's Hidden Words / spam filter may not be
- * returned by the Graph API at all. Disable that filter on the account to widen
- * results.
- */
-export async function getRecentMediaComments(
-  accessToken: string,
-  mediaId: string,
-  sinceMs: number,
-  max = 800
-): Promise<InstagramComment[]> {
-  const results: InstagramComment[] = [];
-
-  const first = new URL(`${instagramGraphBase()}/${mediaId}/comments`);
-  first.searchParams.set("fields", "id,text,timestamp,from,replies{from}");
-  first.searchParams.set("order", "reverse_chronological");
-  first.searchParams.set("limit", "50");
-  first.searchParams.set("access_token", accessToken);
-
-  let nextUrl: string | null = first.toString();
-
-  while (nextUrl !== null && results.length < max) {
-    const response: Response = await fetch(nextUrl);
-    const page = await handleResponse<{
-      data: InstagramComment[];
-      paging?: { next?: string };
-    }>(response);
-    const data = page.data ?? [];
-    results.push(...data);
-
-    // Newest-first, so once the last item on a page predates the window there
-    // is nothing older worth fetching.
-    const oldest = data[data.length - 1];
-    if (oldest?.timestamp && Date.parse(oldest.timestamp) < sinceMs) break;
-    nextUrl = page.paging?.next ?? null;
-  }
-
-  return results
-    .filter((c) => !c.timestamp || Date.parse(c.timestamp) >= sinceMs)
-    .slice(0, max);
-}
-
 // --- Direct message inbox (Conversations API) ---------------------------
 
 export interface InstagramParticipant {
@@ -484,12 +436,45 @@ export interface InstagramParticipant {
   username?: string;
 }
 
+/** CTA on a button/generic template when Meta echoes the message back. */
+export interface InstagramMessageCta {
+  title?: string;
+  type?: string;
+  url?: string;
+}
+
+export interface InstagramMessageAttachment {
+  id?: string;
+  name?: string;
+  file_url?: string;
+  image_data?: { url?: string; preview_url?: string };
+  video_data?: { url?: string };
+  generic_template?: {
+    title?: string;
+    subtitle?: string;
+    cta?: InstagramMessageCta[];
+  };
+}
+
+export interface InstagramMessageShare {
+  name?: string;
+  description?: string;
+  type?: string;
+  link?: string;
+  url?: string;
+}
+
 export interface InstagramMessage {
   id: string;
   created_time?: string;
+  // Empty for button/generic templates — body lives under attachments.
   message?: string;
   from?: InstagramParticipant;
   to?: { data: InstagramParticipant[] };
+  attachments?: { data?: InstagramMessageAttachment[] };
+  shares?: { data?: InstagramMessageShare[] };
+  story?: { link?: string; id?: string };
+  is_unsupported?: boolean;
 }
 
 export interface InstagramConversation {
@@ -497,6 +482,54 @@ export interface InstagramConversation {
   updated_time?: string;
   participants?: { data: InstagramParticipant[] };
   messages?: { data: InstagramMessage[] };
+}
+
+// Fields needed to render both plain text and template/attachment DMs.
+const MESSAGE_LIST_FIELDS =
+  "id,created_time,from,message,attachments,shares{name,description,type},story,is_unsupported";
+const MESSAGE_DETAIL_FIELDS =
+  "id,created_time,from,to,message,attachments,shares{name,description,type},story,is_unsupported";
+
+/**
+ * Human-readable body for inbox UI. Campaign DMs are often button templates:
+ * Meta returns an empty `message` and puts the copy on
+ * `attachments.data[].generic_template.title` (plus CTA button titles).
+ */
+export function getMessageDisplayText(m: InstagramMessage): string {
+  const plain = m.message?.trim();
+  if (plain) return plain;
+
+  for (const att of m.attachments?.data ?? []) {
+    const template = att.generic_template;
+    if (template) {
+      const title = template.title?.trim() || template.subtitle?.trim() || "";
+      const buttons = (template.cta ?? [])
+        .map((c) => c.title?.trim())
+        .filter((t): t is string => Boolean(t));
+      if (title && buttons.length > 0) {
+        return `${title}\n[${buttons.join("] [")}]`;
+      }
+      if (title) return title;
+      if (buttons.length > 0) return `[${buttons.join("] [")}]`;
+      return "Template message";
+    }
+    if (att.image_data) return "Photo";
+    if (att.video_data) return "Video";
+    if (att.file_url || att.name) return att.name?.trim() || "Attachment";
+  }
+
+  const share = m.shares?.data?.[0];
+  if (share) {
+    const label = share.name?.trim() || share.description?.trim();
+    if (label) return label;
+    if (share.type === "reel" || share.type === "ig_reel") return "Shared reel";
+    if (share.type === "post" || share.type === "ig_post") return "Shared post";
+    return "Shared media";
+  }
+
+  if (m.story) return "Story reply";
+  if (m.is_unsupported) return "Unsupported message";
+  return "";
 }
 
 /**
@@ -512,7 +545,7 @@ export async function getConversations(
   url.searchParams.set("platform", "instagram");
   url.searchParams.set(
     "fields",
-    "participants,updated_time,messages.limit(1){message,from,created_time}"
+    `participants,updated_time,messages.limit(1){${MESSAGE_LIST_FIELDS}}`
   );
   url.searchParams.set("limit", "50");
   url.searchParams.set("access_token", accessToken);
@@ -531,7 +564,7 @@ export async function getConversationMessages(
   conversationId: string
 ): Promise<InstagramMessage[]> {
   const url = new URL(`${instagramGraphBase()}/${conversationId}`);
-  url.searchParams.set("fields", "messages{id,created_time,from,to,message}");
+  url.searchParams.set("fields", `messages{${MESSAGE_DETAIL_FIELDS}}`);
   url.searchParams.set("access_token", accessToken);
 
   const response = await fetch(url.toString());

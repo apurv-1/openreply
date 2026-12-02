@@ -13,6 +13,7 @@ import { useEffect, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import CampaignPreview, { type PreviewTab } from "@/components/campaign-preview";
+import { DEFAULT_FOLLOW_BUTTON, DEFAULT_FOLLOW_PROMPT } from "@/lib/campaigns/follow-gate";
 
 interface Campaign {
   id: string;
@@ -37,6 +38,7 @@ interface Campaign {
   publicReplyEnabled: boolean;
   publicReplyMessage: string | null;
   publicReplyMessages: string[];
+  replyContext: string | null;
   isActive: boolean;
   instagramAccountId: string | null;
   instagramAccount: { username: string } | null;
@@ -231,6 +233,19 @@ export default function CampaignDetailPage() {
           )}
         </Summary>
 
+        {campaign.replyContext && (
+          <Summary title="Other comments get a reply written for them">
+            <p className="text-xs text-muted">
+              A comment without the trigger word gets no DM. The model reads
+              what the video says and the comment, then writes a short public
+              reply or leaves the comment alone.
+            </p>
+            <FieldBox>
+              <span className="whitespace-pre-wrap">{campaign.replyContext}</span>
+            </FieldBox>
+          </Summary>
+        )}
+
         {campaign.openingDmEnabled && (
           <Summary title="They will get an opening DM">
             <FieldBox>{campaign.openingDmMessage || "Opening message"}</FieldBox>
@@ -242,10 +257,10 @@ export default function CampaignDetailPage() {
           <Summary title="They must follow first">
             <FieldBox>
               {campaign.followPromptMessage ||
-                "quick favor before i send your link. i don't make any money from this, it's free. if you want to support me, just don't unfollow after, and star the repo on github if it helps you. tap the button once you're following and i'll send it over"}
+                DEFAULT_FOLLOW_PROMPT}
             </FieldBox>
             <FieldBox>
-              {campaign.followPromptButtonLabel || "i'm following"}
+              {campaign.followPromptButtonLabel || DEFAULT_FOLLOW_BUTTON}
             </FieldBox>
           </Summary>
         )}
@@ -333,7 +348,7 @@ export default function CampaignDetailPage() {
             requireFollow={campaign.requireFollow}
             followPromptMessage={campaign.followPromptMessage ?? ""}
             followPromptButtonLabel={
-              campaign.followPromptButtonLabel ?? "i'm following"
+              campaign.followPromptButtonLabel ?? DEFAULT_FOLLOW_BUTTON
             }
             followUpEnabled={campaign.followUpEnabled ?? false}
             followUpMessage={campaign.followUpMessage ?? ""}
@@ -426,21 +441,33 @@ function YouTubeCampaignDetail({
         </FieldBox>
       </Summary>
 
-      <Summary
-        title={`They get one of these public replies (${campaign.publicReplyMessages.length})`}
-      >
-        <p className="text-xs text-muted">
-          Each comment gets the reply used least so far, so no reply repeats
-          until every other one has been used as often.
-        </p>
-        <ol className="space-y-1.5">
-          {campaign.publicReplyMessages.map((m, i) => (
-            <li key={i}>
-              <FieldBox>{m}</FieldBox>
-            </li>
-          ))}
-        </ol>
-      </Summary>
+      {campaign.replyContext ? (
+        <Summary title="They get a reply written for their comment">
+          <p className="text-xs text-muted">
+            The model reads what the video says and the comment, then writes a
+            short reply or leaves the comment alone.
+          </p>
+          <FieldBox>
+            <span className="whitespace-pre-wrap">{campaign.replyContext}</span>
+          </FieldBox>
+        </Summary>
+      ) : (
+        <Summary
+          title={`They get one of these public replies (${campaign.publicReplyMessages.length})`}
+        >
+          <p className="text-xs text-muted">
+            Each comment gets the reply used least so far, so no reply repeats
+            until every other one has been used as often.
+          </p>
+          <ol className="space-y-1.5">
+            {campaign.publicReplyMessages.map((m, i) => (
+              <li key={i}>
+                <FieldBox>{m}</FieldBox>
+              </li>
+            ))}
+          </ol>
+        </Summary>
+      )}
 
       <div className="grid grid-cols-2 gap-4">
         <div className="panel rounded p-4">

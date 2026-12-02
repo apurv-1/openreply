@@ -1,136 +1,142 @@
 /**
  * Rate Limiter — Unit Tests
  *
- * Tests the hourly private-reply cap enforcement using mocked Redis.
+ * Tests the hourly private-reply cap enforcement against an in-memory
+ * Coordinator with the Durable Object's reserve semantics.
  * Assertions derive from RATE_LIMIT_MAX so they survive a change to the cap.
  */
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { fakeCoordinator, resetCoordinators } from "./helpers/fake-coordinator";
 
-const { mockGet, mockEval, mockDel } = vi.hoisted(() => ({
-  mockGet: vi.fn(),
-  mockEval: vi.fn(),
-  mockDel: vi.fn(),
-}));
-
-vi.mock("ioredis", () => {
-  const MockRedis = vi.fn().mockImplementation(function (
-    this: Record<string, unknown>
-  ) {
-    this.get = mockGet;
-    this.eval = mockEval;
-    this.del = mockDel;
-    return this;
-  });
-  return { default: MockRedis };
-});
-
-vi.stubEnv("REDIS_URL", "redis://localhost:6379");
+vi.mock("@/lib/cloudflare/env", async () =>
+  (await import("./helpers/fake-coordinator")).fakeEnvModule()
+);
 
 import {
-  checkRateLimit,
-  incrementDMCounter,
+  getCurrentDMCount,
   reserveDMSlot,
   RATE_LIMIT_MAX,
+  REQUEUE_DELAY_MS,
 } from "../lib/utils/rate-limiter";
 
+/** Fills the account's hourly counter to `count` without going through the API. */
+async function fill(account: string, count: number) {
+  await fakeCoordinator(`rate:dm:${account}`).reserve(
+    "private-replies",
+    count,
+    RATE_LIMIT_MAX,
+    3_600_000
+  );
+}
+
 beforeEach(() => {
-  vi.clearAllMocks();
+  resetCoordinators();
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-11-22T10:00:00Z"));
 });
 
-describe("checkRateLimit", () => {
-  it("should allow when count is below limit", async () => {
-    mockGet.mockResolvedValue("50");
-
-    const result = await checkRateLimit("account_123");
-
-    expect(result.allowed).toBe(true);
-    expect(result.currentCount).toBe(50);
-    expect(result.remainingDMs).toBe(RATE_LIMIT_MAX - 50);
-    expect(result.shouldRequeue).toBe(false);
-    expect(result.shouldSkip).toBe(false);
-    expect(result.reserved).toBe(false);
-  });
-
-  it("should allow when no previous count exists", async () => {
-    mockGet.mockResolvedValue(null);
-
-    const result = await checkRateLimit("account_123");
-
-    expect(result.allowed).toBe(true);
-    expect(result.currentCount).toBe(0);
-    expect(result.remainingDMs).toBe(RATE_LIMIT_MAX);
-  });
-
-  it("should deny when count reaches the limit", async () => {
-    mockGet.mockResolvedValue(String(RATE_LIMIT_MAX));
-
-    const result = await checkRateLimit("account_123");
-
-    expect(result.allowed).toBe(false);
-    expect(result.shouldRequeue).toBe(true);
-    expect(result.shouldSkip).toBe(false);
-  });
-
-  it("should skip after max requeue attempts", async () => {
-    mockGet.mockResolvedValue(String(RATE_LIMIT_MAX));
-
-    const result = await checkRateLimit("account_123", 3);
-
-    expect(result.allowed).toBe(false);
-    expect(result.shouldRequeue).toBe(false);
-    expect(result.shouldSkip).toBe(true);
-  });
+afterEach(() => {
+  vi.useRealTimers();
 });
 
 describe("reserveDMSlot", () => {
-  it("should atomically reserve a slot when below the hourly cap", async () => {
-    mockEval.mockResolvedValue([1, 51, 139]);
+  it("should reserve a slot in the account's own scope when below the hourly cap", async () => {
+    await fill("account_123", 50);
 
     const result = await reserveDMSlot("account_123");
 
-    expect(mockEval).toHaveBeenCalledWith(
-      expect.any(String),
+    expect(fakeCoordinator("rate:dm:account_123").reserve).toHaveBeenLastCalledWith(
+      "private-replies",
       1,
-      "rate:dm:account_123",
       RATE_LIMIT_MAX,
-      3600
+      3_600_000
     );
-    expect(result.allowed).toBe(true);
-    expect(result.reserved).toBe(true);
-    expect(result.currentCount).toBe(51);
-    expect(result.remainingDMs).toBe(139);
+    expect(result).toEqual({
+      allowed: true,
+      currentCount: 51,
+      remainingDMs: RATE_LIMIT_MAX - 51,
+      shouldRequeue: false,
+      requeueDelayMs: 0,
+      shouldSkip: false,
+      reserved: true,
+    });
   });
 
-  it("should recommend requeue when the atomic reserve is denied", async () => {
-    mockEval.mockResolvedValue([0, RATE_LIMIT_MAX, 0]);
+  it("should allow the first send of the hour", async () => {
+    const result = await reserveDMSlot("account_123");
+
+    expect(result.allowed).toBe(true);
+    expect(result.currentCount).toBe(1);
+    expect(result.remainingDMs).toBe(RATE_LIMIT_MAX - 1);
+  });
+
+  it("should hand out exactly the cap and then refuse", async () => {
+    await fill("account_123", RATE_LIMIT_MAX - 1);
+
+    expect((await reserveDMSlot("account_123")).reserved).toBe(true);
+    const denied = await reserveDMSlot("account_123");
+    expect(denied.reserved).toBe(false);
+    expect(await getCurrentDMCount("account_123")).toBe(RATE_LIMIT_MAX);
+  });
+
+  it("should recommend requeue when the reserve is denied", async () => {
+    await fill("account_123", RATE_LIMIT_MAX);
 
     const result = await reserveDMSlot("account_123", 0);
 
     expect(result.allowed).toBe(false);
     expect(result.reserved).toBe(false);
+    expect(result.currentCount).toBe(RATE_LIMIT_MAX);
+    expect(result.remainingDMs).toBe(0);
     expect(result.shouldRequeue).toBe(true);
+    expect(result.requeueDelayMs).toBe(REQUEUE_DELAY_MS);
     expect(result.shouldSkip).toBe(false);
   });
 
+  it("should still requeue on the second and third denials", async () => {
+    await fill("account_123", RATE_LIMIT_MAX);
+
+    for (const attempt of [1, 2]) {
+      const result = await reserveDMSlot("account_123", attempt);
+      expect(result.shouldRequeue).toBe(true);
+      expect(result.shouldSkip).toBe(false);
+    }
+  });
+
   it("should skip after max requeue attempts", async () => {
-    mockEval.mockResolvedValue(["0", String(RATE_LIMIT_MAX), "0"]);
+    await fill("account_123", RATE_LIMIT_MAX);
 
     const result = await reserveDMSlot("account_123", 3);
 
     expect(result.allowed).toBe(false);
     expect(result.shouldRequeue).toBe(false);
+    expect(result.requeueDelayMs).toBe(0);
     expect(result.shouldSkip).toBe(true);
+  });
+
+  it("should keep accounts apart", async () => {
+    await fill("account_123", RATE_LIMIT_MAX);
+
+    expect((await reserveDMSlot("account_456")).reserved).toBe(true);
+  });
+
+  it("should open a new window an hour after the first send", async () => {
+    await fill("account_123", RATE_LIMIT_MAX);
+    expect((await reserveDMSlot("account_123")).reserved).toBe(false);
+
+    vi.setSystemTime(new Date("2026-11-22T11:00:00Z"));
+    const result = await reserveDMSlot("account_123");
+    expect(result.reserved).toBe(true);
+    expect(result.currentCount).toBe(1);
   });
 });
 
-describe("incrementDMCounter", () => {
-  it("should use the atomic reservation path", async () => {
-    mockEval.mockResolvedValue([1, 51, 139]);
-
-    const count = await incrementDMCounter("account_123");
-
-    expect(mockEval).toHaveBeenCalled();
-    expect(count).toBe(51);
+describe("getCurrentDMCount", () => {
+  it("should read the current hour's count, 0 when nothing was sent", async () => {
+    expect(await getCurrentDMCount("account_123")).toBe(0);
+    await reserveDMSlot("account_123");
+    await reserveDMSlot("account_123");
+    expect(await getCurrentDMCount("account_123")).toBe(2);
   });
 });

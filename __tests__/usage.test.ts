@@ -1,26 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { mockPrisma, mockTx } = vi.hoisted(() => {
-  const tx = {
+// D1 has no interactive transactions: each step is its own conditional UPDATE
+// on prisma directly.
+const { mockPrisma } = vi.hoisted(() => ({
+  mockPrisma: {
     workspace: {
-      findUnique: vi.fn(),
       updateMany: vi.fn(),
+      findUnique: vi.fn(),
     },
-  };
-
-  return {
-    mockTx: tx,
-    mockPrisma: {
-      $transaction: vi.fn((callback: (txArg: typeof tx) => unknown) =>
-        callback(tx)
-      ),
-      workspace: {
-        updateMany: vi.fn(),
-        findUnique: vi.fn(),
-      },
-    },
-  };
-});
+  },
+}));
 
 vi.mock("@/lib/db/client", () => ({
   prisma: mockPrisma,
@@ -46,12 +35,12 @@ afterEach(() => {
 const LIMIT = 2_000_000_000;
 
 describe("reserveWorkspaceDMSend", () => {
-  it("atomically increments usage when the workspace is under its limit", async () => {
+  it("increments usage with one conditional update when the workspace is under its limit", async () => {
     const periodStart = new Date("2026-05-01T00:00:00.000Z");
-    mockTx.workspace.updateMany
+    mockPrisma.workspace.updateMany
       .mockResolvedValueOnce({ count: 0 })
       .mockResolvedValueOnce({ count: 1 });
-    mockTx.workspace.findUnique.mockResolvedValueOnce({
+    mockPrisma.workspace.findUnique.mockResolvedValueOnce({
       usagePeriodStart: periodStart,
       dmsSentThisPeriod: 99,
     });
@@ -65,7 +54,7 @@ describe("reserveWorkspaceDMSend", () => {
       limit: LIMIT,
       periodStart,
     });
-    expect(mockTx.workspace.updateMany).toHaveBeenNthCalledWith(2, {
+    expect(mockPrisma.workspace.updateMany).toHaveBeenNthCalledWith(2, {
       where: {
         id: "workspace_123",
         usagePeriodStart: { gte: new Date(2026, 4, 1) },
@@ -77,8 +66,8 @@ describe("reserveWorkspaceDMSend", () => {
 
   it("denies without incrementing when the limit is already reached", async () => {
     const periodStart = new Date("2026-05-01T00:00:00.000Z");
-    mockTx.workspace.updateMany.mockResolvedValueOnce({ count: 0 });
-    mockTx.workspace.findUnique.mockResolvedValueOnce({
+    mockPrisma.workspace.updateMany.mockResolvedValueOnce({ count: 0 });
+    mockPrisma.workspace.findUnique.mockResolvedValueOnce({
       usagePeriodStart: periodStart,
       dmsSentThisPeriod: LIMIT,
     });
@@ -88,15 +77,15 @@ describe("reserveWorkspaceDMSend", () => {
     expect(result.allowed).toBe(false);
     expect(result.reserved).toBe(false);
     expect(result.remaining).toBe(0);
-    expect(mockTx.workspace.updateMany).toHaveBeenCalledTimes(1);
+    expect(mockPrisma.workspace.updateMany).toHaveBeenCalledTimes(1);
   });
 
   it("denies if another concurrent reservation wins the last slot", async () => {
     const periodStart = new Date("2026-05-01T00:00:00.000Z");
-    mockTx.workspace.updateMany
+    mockPrisma.workspace.updateMany
       .mockResolvedValueOnce({ count: 0 })
       .mockResolvedValueOnce({ count: 0 });
-    mockTx.workspace.findUnique
+    mockPrisma.workspace.findUnique
       .mockResolvedValueOnce({
         usagePeriodStart: periodStart,
         dmsSentThisPeriod: 99,

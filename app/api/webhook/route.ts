@@ -1,15 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/db/client";
-import { getDMQueue } from "@/lib/queue/client";
+import { enqueueDmBatch, type EnqueueOptions } from "@/lib/queue/client";
+import type { DmQueueJob } from "@/lib/queue/types";
 import {
   parseCommentEvents,
   parsePostbackEvents,
   parseReadEvents,
   verifyWebhookSignature,
 } from "@/lib/meta/webhook";
-import { POSTBACK_JOB_NAME } from "@/lib/queue/client";
 import { Prisma } from "@/app/generated/prisma/client";
-import { firstInWindow } from "@/lib/ops/first-in-window";
+import { firstAtEdge } from "@/lib/cloudflare/edge-once";
 
 const OPENING_DM_READ_FALLBACK_DELAY_MS = 5 * 60 * 1000;
 const SIGNATURE_FAILURE_LOG_WINDOW_SECONDS = 10 * 60;
@@ -39,9 +39,11 @@ export async function POST(request: NextRequest) {
     // silent 401. This is the common symptom of FACEBOOK_APP_SECRET being
     // set to the wrong app's secret for the webhook's signing key.
     // Anyone on the internet can POST here unsigned, so only the first failure
-    // in each window is written, which caps the table at 144 rows a day.
+    // in each window is written, which caps the table near 144 rows a day. The
+    // check uses the edge cache, not the Coordinator, so a flood of unsigned
+    // POSTs cannot spend the Durable Object requests the DM jobs need.
     if (
-      await firstInWindow(
+      await firstAtEdge(
         "ops:webhook-signature-failed",
         SIGNATURE_FAILURE_LOG_WINDOW_SECONDS
       )
@@ -93,36 +95,37 @@ export async function POST(request: NextRequest) {
     const commentEvents = parseCommentEvents(
       payload as Parameters<typeof parseCommentEvents>[0]
     );
-    const queue = getDMQueue();
+    // Every job of this delivery goes to the queue in one batch at the end, so
+    // a busy delivery costs one queue call. The job ids deduplicate a delivery
+    // Meta repeats (lib/queue/runner.ts).
+    const jobs: { job: DmQueueJob; options: EnqueueOptions }[] = [];
+    let workspaceId: string | null = null;
 
     for (const event of commentEvents) {
-      const account = await prisma.instagramAccount.findUnique({
-        where: { instagramId: event.instagramAccountId },
-        select: { workspaceId: true },
-      });
-
-      await queue.add(
-        "process-comment",
-        {
-          instagramAccountId: event.instagramAccountId,
-          commentId: event.commentId,
-          commentText: event.commentText,
-          commenterId: event.commenterId,
-          commenterName: event.commenterName,
-          mediaId: event.mediaId,
-          source: "WEBHOOK",
-        },
-        {
-          jobId: `comment_${event.instagramAccountId}_${event.commentId}`,
-        }
-      );
-
-      if (account) {
-        await prisma.webhookEvent.update({
-          where: { id: webhookEvent.id },
-          data: { workspaceId: account.workspaceId },
+      if (workspaceId === null) {
+        const account = await prisma.instagramAccount.findUnique({
+          where: { instagramId: event.instagramAccountId },
+          select: { workspaceId: true },
         });
+        workspaceId = account?.workspaceId ?? null;
       }
+
+      jobs.push({
+        job: {
+          name: "process-comment",
+          data: {
+            instagramAccountId: event.instagramAccountId,
+            commentId: event.commentId,
+            commentText: event.commentText,
+            commenterId: event.commenterId,
+            commenterName: event.commenterName,
+            mediaId: event.mediaId,
+            ...(event.parentId ? { parentId: event.parentId } : {}),
+            source: "WEBHOOK",
+          },
+        },
+        options: { id: `comment_${event.instagramAccountId}_${event.commentId}` },
+      });
     }
 
     // Button taps from opening DMs → deliver the reveal message.
@@ -131,22 +134,23 @@ export async function POST(request: NextRequest) {
     );
 
     for (const event of postbackEvents) {
-      await queue.add(
-        POSTBACK_JOB_NAME,
-        {
-          instagramAccountId: event.instagramAccountId,
-          userId: event.userId,
-          payload: event.payload,
-          mid: event.mid,
+      jobs.push({
+        job: {
+          name: "process-postback",
+          data: {
+            instagramAccountId: event.instagramAccountId,
+            userId: event.userId,
+            payload: event.payload,
+            mid: event.mid,
+          },
         },
-        {
-          // BullMQ forbids ":" in custom job ids, and the payload is
-          // "reveal:<id>", so build with underscores and strip any colons.
-          jobId: `postback_${event.instagramAccountId}_${event.userId}_${(
+        options: {
+          // The same ids as under BullMQ, so a tap counts once.
+          id: `postback_${event.instagramAccountId}_${event.userId}_${(
             event.mid ?? event.payload
           ).replace(/:/g, "_")}`,
-        }
-      );
+        },
+      });
     }
 
     // If a user reads the opening DM and never taps the button, deliver the
@@ -156,55 +160,64 @@ export async function POST(request: NextRequest) {
       payload as Parameters<typeof parseReadEvents>[0]
     );
 
-    for (const event of readEvents) {
-      const openingLogs = await prisma.dmLog.findMany({
-        where: {
-          commenterId: event.userId,
-          status: "SENT",
-          automation: {
-            isActive: true,
-            openingDmEnabled: true,
-            instagramAccount: {
-              instagramId: event.instagramAccountId,
+    // One query for every read event in the delivery: a query per event could
+    // run a busy delivery past the invocation's subrequest limit.
+    const readers = [...new Set(readEvents.map((event) => event.userId))];
+    const openingLogs =
+      readers.length === 0
+        ? []
+        : await prisma.dmLog.findMany({
+            where: {
+              commenterId: { in: readers },
+              status: "SENT",
+              automation: {
+                isActive: true,
+                openingDmEnabled: true,
+                instagramAccount: {
+                  instagramId: { in: [...new Set(readEvents.map((e) => e.instagramAccountId))] },
+                },
+              },
             },
-          },
-        },
-        select: {
-          automation: {
             select: {
-              id: true,
+              commenterId: true,
+              automation: {
+                select: { id: true, instagramAccount: { select: { instagramId: true } } },
+              },
+            },
+          });
+
+    const scheduled = new Set<string>();
+    for (const event of readEvents) {
+      for (const log of openingLogs) {
+        if (log.commenterId !== event.userId) continue;
+        if (log.automation.instagramAccount?.instagramId !== event.instagramAccountId) continue;
+        const id = `read_fallback_${event.instagramAccountId}_${event.userId}_${log.automation.id}`;
+        if (scheduled.has(id)) continue;
+        scheduled.add(id);
+
+        jobs.push({
+          job: {
+            name: "process-postback",
+            data: {
+              instagramAccountId: event.instagramAccountId,
+              userId: event.userId,
+              payload: `reveal:${log.automation.id}`,
+              fallback: true,
             },
           },
-        },
-      });
-
-      const scheduledAutomationIds = new Set<string>();
-      for (const log of openingLogs) {
-        const automation = log.automation;
-        if (scheduledAutomationIds.has(automation.id)) continue;
-        scheduledAutomationIds.add(automation.id);
-
-        await queue.add(
-          POSTBACK_JOB_NAME,
-          {
-            instagramAccountId: event.instagramAccountId,
-            userId: event.userId,
-            payload: `reveal:${automation.id}`,
-            fallback: true,
-          },
-          {
-            delay: OPENING_DM_READ_FALLBACK_DELAY_MS,
-            jobId: `read_fallback_${event.instagramAccountId}_${event.userId}_${automation.id}`,
-          }
-        );
+          options: { id, delayMs: OPENING_DM_READ_FALLBACK_DELAY_MS },
+        });
       }
     }
+
+    await enqueueDmBatch(jobs);
 
     await prisma.webhookEvent.update({
       where: { id: webhookEvent.id },
       data: {
         status: "PROCESSED",
         processedAt: new Date(),
+        ...(workspaceId ? { workspaceId } : {}),
       },
     });
 

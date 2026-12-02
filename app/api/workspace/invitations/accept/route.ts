@@ -50,26 +50,26 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  await prisma.$transaction([
-    prisma.workspaceMember.upsert({
-      where: {
-        workspaceId_userId: {
-          workspaceId: invitation.workspaceId,
-          userId: session.user.id,
-        },
-      },
-      create: {
+  // D1 has no transactions. Both writes are idempotent, so a retry after a
+  // failure between them finishes the job.
+  await prisma.workspaceMember.upsert({
+    where: {
+      workspaceId_userId: {
         workspaceId: invitation.workspaceId,
         userId: session.user.id,
-        role: invitation.role,
       },
-      update: { role: invitation.role },
-    }),
-    prisma.workspaceInvitation.update({
-      where: { id: invitation.id },
-      data: { status: "ACCEPTED", acceptedAt: new Date() },
-    }),
-  ]);
+    },
+    create: {
+      workspaceId: invitation.workspaceId,
+      userId: session.user.id,
+      role: invitation.role,
+    },
+    update: { role: invitation.role },
+  });
+  await prisma.workspaceInvitation.update({
+    where: { id: invitation.id },
+    data: { status: "ACCEPTED", acceptedAt: new Date() },
+  });
 
   return NextResponse.json({
     success: true,

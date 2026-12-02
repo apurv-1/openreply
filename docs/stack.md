@@ -1,78 +1,65 @@
 # Stack
 
-Everything OpenReply needs to run, in one place: the application libraries, the
-runtime processes, and the specific (free) services this instance is deployed on.
+This page lists what OpenReply is built with and the Cloudflare pieces it runs on.
 For the step-by-step setup, see [setup.md](setup.md).
+For how the pieces fit together, see [cloudflare.md](cloudflare.md).
 
 ## Application
 
 | Layer | Tool |
 | --- | --- |
-| Framework | Next.js 16 (App Router, Turbopack) + React 19 |
+| Framework | Next.js 16 (App Router) and React 19 |
 | Language | TypeScript 5 |
-| ORM / DB | Prisma 7 with the `@prisma/adapter-pg` driver, PostgreSQL |
-| Queue | BullMQ 5 on Redis, via `ioredis` |
+| Cloudflare build | OpenNext (`@opennextjs/cloudflare`) and Wrangler 4 |
+| ORM and database | Prisma 7 with the `@prisma/adapter-d1` driver, Cloudflare D1 |
+| Queues | Cloudflare Queues |
+| Counters, locks, OAuth verifiers | A Durable Object, `Coordinator` |
 | Auth | Auth.js / NextAuth 5 (email magic links) |
 | Email | Resend (login links) |
 | Validation | Zod 4 |
 | Charts | Recharts 3 |
 | Styling | Tailwind CSS 4 |
 | Tests | Vitest 4 |
-| Worker runtime | `tsx` (runs `worker/dm-worker.ts`) |
 | Instagram | Official Meta Graph API (Instagram Login) |
 | YouTube | YouTube Data API v3 (Google OAuth), public comment replies only |
 
-## Runtime — two processes, two datastores
+## Runtime
 
-- **Web app + API** (`npm run dev` / `npm start`): Next.js. Serves the dashboard,
-  the OAuth callback, and the incoming webhook. Serverless-friendly; runs on Vercel.
-- **Worker** (`npm run worker`): a long-running Node process. Consumes the send
-  queue, sends the DMs, runs the polling reconciler, and performs the follow-gate
-  `is_user_follow_business` checks. **Must stay always-on**, so it cannot run on
-  Vercel — it needs an always-on host.
-- **PostgreSQL**: campaigns, DM logs, accounts, sessions, tracked links, click events.
-- **Redis**: the BullMQ send queue and the per-account rate limiter. Must speak the
-  native Redis protocol over TCP (an HTTP-only Redis will not work with BullMQ).
+Everything runs in one Cloudflare Worker named `openreply`, on the Workers free plan.
+`cloudflare/worker.ts` is the entry point.
 
-The web app and the worker must share the same `DATABASE_URL`, `REDIS_URL`, and
-`ENCRYPTION_KEY`. The web app stores the encrypted Instagram token; the worker
-decrypts it to send. Different keys mean every send fails to decrypt.
+| Piece | What it does |
+| --- | --- |
+| `fetch` handler | Serves the dashboard, the OAuth callbacks and the Instagram webhook. |
+| `InternalApi` entrypoint | Serves `/api/v1` to the reel publisher's service binding only. |
+| Queue `openreply-dm` | Webhook jobs: matching a comment and sending the DM and public reply. |
+| Queue `openreply-jobs` | Scheduled jobs: attaching the next reel, the YouTube sweep, token refresh, follower snapshots. |
+| Queue `openreply-dead` | Dead-letter queue for both consumers. |
+| Cron Trigger | One tick every 15 minutes; `cloudflare/schedule.ts` decides which jobs are due. |
+| D1 database `openreply` | Campaigns, DM logs, accounts, sessions, tracked links, click events and the YouTube poll state. |
+| `Coordinator` Durable Object | The per-account rate limiter, job leases, OAuth verifiers and other short-lived counters. |
 
-## Reference free deployment
+Bindings, queue settings and the cron schedule are in `wrangler.jsonc`.
+The free plan limits that shaped the code are in [cloudflare.md](cloudflare.md#free-plan-limits-that-shaped-the-code).
 
-The zero-cost stack this instance runs on. Alternatives (e.g. Railway for the
-worker + Postgres + Redis) are covered in [setup.md](setup.md).
+## Outside services
 
 | Piece | Service | Free tier |
 | --- | --- | --- |
-| Web app | Vercel (Hobby) | Free |
-| PostgreSQL | Neon | Free (~0.5 GB) |
-| Redis | Redis Cloud (Essentials) | Free (30 MB, TCP) |
-| Worker (24/7) | Oracle Cloud "Always Free" VM (VM.Standard.E2.1.Micro, Ubuntu 22.04, kept alive with `pm2`) | Free forever |
 | Login email | Resend | Free (3k emails/mo) |
 | Instagram API | Meta app with Instagram Login | Free |
-
-## Self-hosted on a Mac
-
-The alternative to the free services above is one always-on Mac.
-`compose.production.yml` runs Postgres, Redis, a one-shot migration, the web app, the worker, a cron container and a Cloudflare named tunnel in Docker.
-The web app is published on `127.0.0.1:3555` only, and the tunnel gives it a public hostname.
-The cron routes and `/api/v1` refuse any request that came through the tunnel.
-The steps are in [setup.md](setup.md#run-it-on-a-mac).
+| YouTube API | Google Cloud project with the YouTube Data API v3 | 10,000 units a day |
 
 ## Environment variables
 
-Names only — values live in `.env` (gitignored) or the host's env settings, never
-in the repo. Full descriptions are in [setup.md](setup.md#environment-variables).
+Names only.
+Secrets are set with `npx wrangler secret put <NAME>`, and never live in the repository or in a `.env` file.
+Full descriptions are in [setup.md](setup.md#environment-variables).
 
-`NEXTAUTH_URL`, `NEXTAUTH_SECRET`, `CRON_SECRET`, `ENCRYPTION_KEY`, `DATABASE_URL`,
-`REDIS_URL`, `RESEND_API_KEY`, `EMAIL_FROM`, `META_GRAPH_API_VERSION`,
-`INSTAGRAM_APP_ID`, `INSTAGRAM_APP_SECRET`, `FACEBOOK_APP_SECRET`,
-`WEBHOOK_VERIFY_TOKEN`, `OPENREPLY_API_KEY`.
+Plain settings in `wrangler.jsonc` under `vars`: `NEXTAUTH_URL`, `OUTBOUND_ENABLED`.
 
-For YouTube reply campaigns: `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`,
-`GOOGLE_REDIRECT_URI`, and optionally `YOUTUBE_POLL_INTERVAL_MS`,
-`YOUTUBE_DAILY_QUOTA_CAP` and `YOUTUBE_MAX_REPLIES_PER_SWEEP`.
+Secrets: `NEXTAUTH_SECRET`, `ENCRYPTION_KEY`, `OPENREPLY_API_KEY`, `RESEND_API_KEY`, `EMAIL_FROM`, `META_GRAPH_API_VERSION`, `INSTAGRAM_APP_ID`, `INSTAGRAM_APP_SECRET`, `FACEBOOK_APP_SECRET`, `WEBHOOK_VERIFY_TOKEN`.
 
-On a Mac, `compose.production.yml` also reads `POSTGRES_PASSWORD`, `REDIS_PASSWORD`
-and `COMPOSE_PROFILES` from `.env`, and the tunnel's `TUNNEL_TOKEN` from `.env.tunnel`.
+For YouTube reply campaigns: `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, and optionally `YOUTUBE_DAILY_QUOTA_CAP` and `YOUTUBE_MAX_REPLIES_PER_SWEEP`.
+
+For written public replies: `ADAPTION_API_KEY`, and optionally `ADAPTION_MODEL`.

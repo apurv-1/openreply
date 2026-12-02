@@ -5,32 +5,20 @@
 import { createHash } from "crypto";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { NextRequest } from "next/server";
+import { fakeCoordinator, resetCoordinators } from "./helpers/fake-coordinator";
 
-const { mockPrisma, redisStore, fakeRedis, mockContext } = vi.hoisted(() => {
-  const redisStore = new Map<string, string>();
-  return {
-    mockPrisma: {
-      youTubeChannel: { findUnique: vi.fn(), upsert: vi.fn() },
-      operationalEvent: { create: vi.fn() },
-    },
-    redisStore,
-    fakeRedis: {
-      set: vi.fn(async (key: string, value: string) => {
-        redisStore.set(key, value);
-        return "OK";
-      }),
-      getdel: vi.fn(async (key: string) => {
-        const value = redisStore.get(key) ?? null;
-        redisStore.delete(key);
-        return value;
-      }),
-    },
-    mockContext: vi.fn(),
-  };
-});
+const { mockPrisma, mockContext } = vi.hoisted(() => ({
+  mockPrisma: {
+    youTubeChannel: { findUnique: vi.fn(), upsert: vi.fn() },
+    operationalEvent: { create: vi.fn() },
+  },
+  mockContext: vi.fn(),
+}));
 
 vi.mock("@/lib/db/client", () => ({ prisma: mockPrisma }));
-vi.mock("@/lib/queue/client", () => ({ getRedisConnection: () => fakeRedis }));
+vi.mock("@/lib/cloudflare/env", async () =>
+  (await import("./helpers/fake-coordinator")).fakeEnvModule()
+);
 vi.mock("@/lib/workspace-access", () => ({
   getCurrentWorkspaceContext: mockContext,
   canManageWorkspace: (role: string) => role === "OWNER" || role === "ADMIN",
@@ -45,7 +33,7 @@ const fetchMock = vi.fn();
 
 beforeEach(() => {
   vi.clearAllMocks();
-  redisStore.clear();
+  resetCoordinators();
   vi.stubEnv("NEXTAUTH_URL", BASE);
   vi.stubEnv("NEXTAUTH_SECRET", "s".repeat(32));
   vi.stubEnv("ENCRYPTION_KEY", "a".repeat(64));
@@ -108,11 +96,12 @@ describe("GET /api/youtube/connect", () => {
     );
 
     // The stored verifier hashes to the challenge Google was given.
-    const [verifier] = [...redisStore.values()];
+    const oauth = fakeCoordinator("oauth");
+    const [verifier] = [...oauth.entries.values()].map((entry) => entry.value);
     expect(createHash("sha256").update(verifier).digest("base64url")).toBe(
       location.searchParams.get("code_challenge")
     );
-    expect(fakeRedis.set).toHaveBeenCalledWith(expect.any(String), verifier, "EX", 600);
+    expect(oauth.put).toHaveBeenCalledWith(expect.any(String), verifier, 600_000);
   });
 
   it("refuses members and reports missing configuration", async () => {

@@ -39,6 +39,8 @@ export interface WebhookCommentEvent {
   commenterId: string;
   commenterName?: string;
   mediaId: string;
+  /** Set when the comment is a reply inside another comment's thread. */
+  parentId?: string;
 }
 
 interface WebhookEntry {
@@ -58,6 +60,7 @@ interface WebhookEntry {
         id?: string;
       };
       media_id?: string;
+      parent_id?: string;
     };
   }>;
   messaging?: Array<{
@@ -120,6 +123,7 @@ export function parseCommentEvents(payload: WebhookPayload): WebhookCommentEvent
         commenterId,
         commenterName: value.from?.username,
         mediaId,
+        ...(value.parent_id ? { parentId: value.parent_id } : {}),
       });
     }
   }

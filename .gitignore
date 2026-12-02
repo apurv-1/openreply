@@ -43,3 +43,8 @@ next-env.d.ts
 
 /app/generated/prisma
 .gstack/
+
+# cloudflare
+/.open-next/
+/.wrangler/
+.dev.vars*

@@ -3,10 +3,13 @@
 generator client {
   provider = "prisma-client"
   output   = "../app/generated/prisma"
+  // Workers forbid compiling WebAssembly at run time; this runtime imports the
+  // query compiler as a .wasm module instead.
+  runtime  = "cloudflare"
 }
 
 datasource db {
-  provider = "postgresql"
+  provider = "sqlite"
 }
 
 model User {
@@ -153,7 +156,7 @@ model FollowerSnapshot {
   id                 String   @id @default(cuid())
   instagramAccountId String
   /// Midnight UTC of the day this count belongs to.
-  date               DateTime @db.Date
+  date               DateTime
   followersCount     Int
   /// True when the row was reconstructed from follower_count insight deltas
   /// rather than observed directly, so it can be corrected later.
@@ -203,7 +206,8 @@ model Automation {
   postUrl        String?
   pendingNextReel Boolean @default(false)
   matchAnyPost   Boolean @default(false)
-  keywords       String[]
+  /// JSON array of strings. SQLite has no scalar lists.
+  keywords       Json
   matchAnyWord   Boolean @default(false)
   dmMessage      String?
   openingDmEnabled     Boolean @default(false)
@@ -217,7 +221,13 @@ model Automation {
   followUpMessage String?
   publicReplyEnabled Boolean @default(false)
   publicReplyMessage String?
-  publicReplyMessages String[] @default([])
+  /// JSON array of strings.
+  publicReplyMessages Json     @default("[]")
+  /// What the post says, for the reply writer (lib/replies/writer.ts). When
+  /// set, comments without a trigger word get a public reply written by the
+  /// model from this context, or none. Instagram comments with a trigger word
+  /// still get a publicReplyMessages line, because those say the DM was sent.
+  replyContext            String?
   isActive       Boolean @default(true)
   wholeWordMatch Boolean @default(true)
   reportShareSlug    String? @unique
@@ -233,6 +243,8 @@ model Automation {
   trackedLinks     TrackedLink[]
   linkClicks       LinkClick[]
   youtubeReplyLogs YouTubeReplyLog[]
+  instagramReplyLogs InstagramReplyLog[]
+  youtubePollState   YouTubePollState?
 
   @@index([workspaceId])
   @@index([instagramAccountId])
@@ -292,8 +304,9 @@ model YouTubeReplyLog {
   authorName      String?
   commentText     String
   matchedKeyword  String?
-  /// The reply template chosen by rotation, before {username} is filled in.
-  /// Recorded before the reply is sent, so a retry posts the same text.
+  /// The reply chosen by rotation or written by the reply writer, before
+  /// {username} is filled in. Recorded before the reply is sent, so a retry
+  /// posts the same text. For a SKIPPED row it is the writer's reason.
   replyText       String
   replyId         String?
   status          YouTubeReplyStatus @default(PENDING)
@@ -308,12 +321,53 @@ model YouTubeReplyLog {
   @@index([automationId, status])
 }
 
-// Every comment the system has seen, from either the webhook or the polling
-// reconciler. This is the shared dedup set: a comment id present here has
-// already been queued for processing, so neither path acts on it twice. It is
-// distinct from DmLog (which only records comments that matched a campaign);
-// this records all comments so the reconciler doesn't re-sweep non-matching
-// ones every cycle.
+/// Where the YouTube poller (lib/youtube/poller.ts) is for one campaign. It
+/// lived in Redis on the Mac; it is in the database here so it survives deploys
+/// and the cutover copy can carry it over.
+model YouTubePollState {
+  automationId String    @id
+  /// Comments published before this time have been handled.
+  cursorAt     DateTime?
+  /// When a sweep last finished this campaign; drives pollEveryMs.
+  lastPollAt   DateTime?
+  /// When a sweep last started this campaign; least recent goes first.
+  lastVisitAt  DateTime?
+  updatedAt    DateTime  @updatedAt
+
+  automation Automation @relation(fields: [automationId], references: [id], onDelete: Cascade)
+}
+
+// An ordinary Instagram comment, one without a trigger word, that the reply
+// writer answered in public or chose to leave alone. Comments with a trigger
+// word are in DmLog, because they also get a DM. Kept apart so DM counts and
+// plan limits only ever count DMs.
+model InstagramReplyLog {
+  id            String               @id @default(cuid())
+  automationId  String
+  commentId     String
+  commenterId   String
+  commenterName String?
+  commentText   String
+  /// The reply the writer wrote, recorded before it is sent so a retry posts
+  /// the same text. For a SKIPPED row it is the writer's reason.
+  replyText     String?
+  replyId       String?
+  status        InstagramReplyStatus @default(PENDING)
+  attempts        Int                @default(0)
+  error           String?
+  createdAt       DateTime           @default(now())
+  updatedAt       DateTime           @updatedAt
+
+  automation Automation @relation(fields: [automationId], references: [id], onDelete: Cascade)
+
+  @@unique([automationId, commentId])
+  @@index([automationId, status])
+}
+
+// Comments seen by the Instagram polling reconciler, which was removed on
+// 2 Dec 2026. Nothing writes here any more; the rows are kept as history.
+// Duplicate webhook deliveries are now dropped by the queue runner's job ids
+// (lib/queue/runner.ts) and by DmLog's one row per campaign and comment.
 model ProcessedComment {
   id                 String   @id @default(cuid())
   instagramAccountId String
@@ -409,6 +463,16 @@ enum YouTubeReplyStatus {
   PENDING
   SENT
   FAILED
+  /// The reply writer chose not to answer this comment.
+  SKIPPED
+}
+
+enum InstagramReplyStatus {
+  PENDING
+  SENT
+  FAILED
+  /// The reply writer chose not to answer this comment.
+  SKIPPED
 }
 
 enum WorkspaceRole {

@@ -1,4 +1,0 @@
-# Times are UTC, the container's time zone. The daily jobs keep the times in vercel.json.
-*/15 * * * * /bin/sh /etc/openreply-cron/call.sh attach-next-reel
-0 5 * * * /bin/sh /etc/openreply-cron/call.sh refresh-tokens
-0 7 * * * /bin/sh /etc/openreply-cron/call.sh snapshot-followers
