@@ -28,12 +28,18 @@ import {
 } from "@/lib/billing/usage";
 import { recordWorkerAlert } from "@/lib/ops/worker-health";
 import { reserveInstagramPublicReply } from "@/lib/campaigns/reply-rotation";
+import { writeReply } from "@/lib/replies/writer";
 import { asInstagramCampaign } from "@/lib/campaigns/platform";
 import {
   buildTrackedUrl,
   renderMessageWithTracking,
   renderMessageWithoutLink,
 } from "@/lib/tracking/message";
+import {
+  DEFAULT_FOLLOW_BUTTON,
+  DEFAULT_FOLLOW_PROMPT,
+  FOLLOW_RECHECK_MESSAGE,
+} from "@/lib/campaigns/follow-gate";
 
 const BACKOFF_DELAYS = [5 * 60 * 1000, 15 * 60 * 1000, 45 * 60 * 1000];
 
@@ -96,6 +102,8 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     mediaId,
   } = job.data;
   const requeueAttempt = job.data.requeueAttempt ?? 0;
+  // Whether any campaign took this comment as a trigger for a DM.
+  let triggered = false;
 
   const automations = await prisma.automation.findMany({
     where: {
@@ -138,6 +146,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     if (!matchResult.matched) {
       continue;
     }
+    triggered = true;
 
     const existingLog = await prisma.dmLog.findUnique({
       where: {
@@ -441,7 +450,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
         const promptText = renderMessageWithoutLink({
           message:
             automation.followPromptMessage ||
-            "quick favor before i send your link. i don't make any money from this, it's free. if you want to support me, just don't unfollow after, and star the repo on github if it helps you. tap the button once you're following and i'll send it over",
+            DEFAULT_FOLLOW_PROMPT,
           commenterName,
         });
         await sendPrivateReplyWithButton(
@@ -449,7 +458,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
           automation.instagramAccount.instagramId,
           commentId,
           promptText,
-          automation.followPromptButtonLabel || "i'm following",
+          automation.followPromptButtonLabel || DEFAULT_FOLLOW_BUTTON,
           `followcheck:${automation.id}`
         );
       } else if (automation.trackedLinks.length > 0) {
@@ -540,6 +549,108 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       throw error;
     }
   }
+
+  // No trigger word, so no DM: the post's own campaign may still answer it in
+  // public. Only the campaign bound to this post answers, so an any-post
+  // campaign never adds a second reply, and only top-level comments, so the
+  // writer never ends up talking to someone inside one thread.
+  if (triggered || job.data.parentId) return;
+  const campaign = automations
+    .map((row) => asInstagramCampaign(row))
+    .find(
+      (c) => c?.postId === mediaId && c.publicReplyEnabled && Boolean(c.replyContext)
+    );
+  if (campaign?.replyContext) {
+    await replyToOrdinaryComment(
+      {
+        id: campaign.id,
+        replyContext: campaign.replyContext,
+        encryptedToken: campaign.instagramAccount.accessToken,
+      },
+      job.data,
+      job.attemptsMade + 1
+    );
+  }
+}
+
+/**
+ * Answers an ordinary comment, one without a trigger word, in public with a
+ * reply the reply writer wrote for it, or leaves it alone when the writer says
+ * no reply is better. The outcome is kept in InstagramReplyLog, apart from the
+ * DM log, so DM counts and plan limits only count DMs. A writer or Instagram
+ * failure is recorded and thrown, so the job is tried again with backoff; the
+ * retry posts the text already written instead of asking the model again.
+ */
+async function replyToOrdinaryComment(
+  campaign: { id: string; replyContext: string; encryptedToken: string | null },
+  data: ProcessCommentJob,
+  attempt: number
+): Promise<void> {
+  const { commentId, commentText, commenterId, commenterName } = data;
+  const where = {
+    automationId_commentId: { automationId: campaign.id, commentId },
+  };
+  const existing = await prisma.instagramReplyLog.findUnique({ where });
+  if (existing?.status === "SENT" || existing?.status === "SKIPPED") return;
+  if (!existing) {
+    await prisma.instagramReplyLog.create({
+      data: {
+        automationId: campaign.id,
+        commentId,
+        commenterId,
+        commenterName: commenterName ?? null,
+        commentText,
+      },
+    });
+  }
+
+  let accessToken: string;
+  try {
+    if (!campaign.encryptedToken) throw new Error("No Instagram access token available");
+    accessToken = decryptToken(campaign.encryptedToken);
+  } catch (error) {
+    // Retrying cannot fix a missing or broken token, so record it and stop.
+    await prisma.instagramReplyLog.update({
+      where,
+      data: { status: "FAILED", attempts: attempt, error: formatError(error) },
+    });
+    return;
+  }
+
+  try {
+    let text = existing?.replyText ?? null;
+    if (!text) {
+      const decision = await writeReply({
+        platform: "instagram",
+        context: campaign.replyContext,
+        comment: commentText,
+        authorName: commenterName ?? null,
+      });
+      if (decision.action === "skip") {
+        await prisma.instagramReplyLog.update({
+          where,
+          data: { status: "SKIPPED", replyText: decision.reason, attempts: attempt, error: null },
+        });
+        return;
+      }
+      text = decision.text;
+      await prisma.instagramReplyLog.update({ where, data: { replyText: text } });
+    }
+    const sent = await sendCommentReply(accessToken, commentId, text);
+    await prisma.instagramReplyLog.update({
+      where,
+      data: { status: "SENT", replyId: sent.id, attempts: attempt, error: null },
+    });
+  } catch (error) {
+    console.error("[DM Worker] Ordinary comment reply failed:", formatError(error));
+    await prisma.instagramReplyLog
+      .update({
+        where,
+        data: { status: "FAILED", attempts: attempt, error: formatError(error) },
+      })
+      .catch(() => {});
+    throw error;
+  }
 }
 
 /**
@@ -618,9 +729,7 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
     if (follows === false) {
       if (fallback) return;
       const promptText = renderMessageWithoutLink({
-        message:
-          automation.followPromptMessage ||
-          "quick favor before i send your link. i don't make any money from this, it's free. if you want to support me, just don't unfollow after, and star the repo on github if it helps you. tap the button once you're following and i'll send it over",
+        message: FOLLOW_RECHECK_MESSAGE,
         commenterName,
       });
       try {
@@ -629,7 +738,7 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
           automation.instagramAccount.instagramId,
           userId,
           promptText,
-          automation.followPromptButtonLabel || "i'm following",
+          automation.followPromptButtonLabel || DEFAULT_FOLLOW_BUTTON,
           `followcheck:${automation.id}`
         );
       } catch (error) {

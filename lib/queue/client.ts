@@ -29,6 +29,8 @@ export interface ProcessCommentJob {
   commenterId: string;
   commenterName?: string;
   mediaId: string;
+  /** Set when the comment is a reply inside another comment's thread. */
+  parentId?: string;
   requeueAttempt?: number;
   // Which path enqueued this comment. Recorded in the shared ProcessedComment
   // dedup store, which tells webhook- from polling-caught comments.

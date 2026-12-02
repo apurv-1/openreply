@@ -329,6 +329,13 @@ Optional, for YouTube reply campaigns:
 | `YOUTUBE_DAILY_QUOTA_CAP` | `8000` | The YouTube Data API units openreply may use per day, out of the project's 10,000. |
 | `YOUTUBE_MAX_REPLIES_PER_SWEEP` | `20` | Max replies one sweep sends across all campaigns (50 units each). |
 
+Optional, for written public replies (see "Written replies" below):
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `ADAPTION_API_KEY` | none | Adaption API key. Without it, campaigns with a reply context post no public replies. |
+| `ADAPTION_MODEL` | `glm-5.2` | The Adaption model that writes the replies. |
+
 ## YouTube reply campaigns
 
 YouTube has no DMs and no comment webhooks.
@@ -363,9 +370,34 @@ When the cap is reached, one warning appears in the operational events and repli
 ### Spam filters
 
 Templated replies on every comment can be held by YouTube's spam filters.
-Each comment gets the reply text used least so far on that campaign, and each sweep sends at most `YOUTUBE_MAX_REPLIES_PER_SWEEP` replies.
+Written replies avoid the pattern. A campaign without a reply context gives each comment the reply text used least so far on that campaign.
+Either way, each sweep sends at most `YOUTUBE_MAX_REPLIES_PER_SWEEP` replies.
 A reply that fails is tried up to 3 times, and the newest failure shows on the campaign as "Last failed reply".
 If Google rejects the channel's refresh token, Settings shows the channel as needing to be connected again, and its campaigns pause until it is.
+
+## Written replies
+
+A campaign can carry a reply context: what the post says, such as its title, caption, description and pinned question.
+The reel publisher sends one with every campaign it creates, and sends it again whenever it changes.
+For such a campaign, ordinary comments get a public reply written for that one comment.
+On YouTube that is every comment the campaign matches.
+On Instagram it is every top-level comment on the campaign's own post that has no trigger word.
+Those comments get no DM, and replies inside a comment thread are left alone.
+
+Instagram comments with a trigger word work as before.
+They get the DM and a public reply from the campaign's rotation, because that reply only has to say the DM was sent.
+
+The worker sends the context and the comment to a model on [Adaption](https://docs.adaptionlabs.ai), through its OpenAI-compatible chat completions endpoint.
+The model either writes a short reply or decides that no reply is better, for spam, insults, jokes that need no answer and anything off topic.
+The code and the prompt are in `lib/replies/writer.ts`.
+
+The written text is recorded before it is sent, so a retry posts the same text without asking the model again.
+YouTube records each outcome in its reply log, with `SKIPPED` for a comment the model left alone.
+Instagram records ordinary comments in `InstagramReplyLog`, apart from the DM log, so DM counts and plan limits only count DMs.
+When the model cannot be reached or its answer breaks a rule, such as a link or a reply over 280 characters, nothing is posted.
+YouTube asks again on the next sweep.
+Instagram tries the comment again with the worker's backoff, up to 3 times.
+A campaign without a reply context keeps the old behaviour and rotates through its list of replies.
 
 ## The Meta app
 

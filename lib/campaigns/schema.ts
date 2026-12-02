@@ -38,6 +38,8 @@ export const createAutomationSchema = z
       .max(MAX_PUBLIC_REPLIES)
       .optional()
       .default([]),
+    // With it, the reply writer writes each public reply; see lib/replies/writer.ts.
+    replyContext: z.string().trim().min(1).max(6000).optional().nullable(),
     // Empty string means "no tracked link"; a URL sets one.
     trackedDestinationUrl: z
       .union([z.string().url(), z.literal("")])
@@ -96,6 +98,7 @@ export const updateAutomationSchema = z.object({
     .array(z.string().max(1000))
     .max(MAX_PUBLIC_REPLIES)
     .optional(),
+  replyContext: z.string().trim().min(1).max(6000).optional().nullable(),
   isActive: z.boolean().optional(),
   wholeWordMatch: z.boolean().optional(),
   reportShareEnabled: z.boolean().optional(),
@@ -132,7 +135,11 @@ const v1Base = {
   name: z.string().trim().min(1).max(100),
   keywords: z.array(z.string().trim().min(1).max(50)).max(10),
   matchAnyWord: z.boolean(),
-  publicReplies,
+  // Canned replies, used in rotation only when there is no replyContext.
+  publicReplies: publicReplies.optional(),
+  // What the post says. With it, the reply writer (lib/replies/writer.ts)
+  // writes every public reply for the comment it answers.
+  replyContext: z.string().trim().min(1).max(6000).optional(),
 };
 
 /**
@@ -159,6 +166,14 @@ export const v1CampaignSchema = z
           .strict()
           .optional(),
         requireFollow: z.boolean().optional().default(false),
+        // What a non-follower gets before the link, with its button.
+        followPrompt: z
+          .object({
+            message: z.string().trim().min(1).max(1000),
+            button: z.string().trim().min(1).max(20),
+          })
+          .strict()
+          .optional(),
       })
       .strict(),
     z
@@ -172,6 +187,10 @@ export const v1CampaignSchema = z
     message: "Add at least one keyword, or set matchAnyWord",
     path: ["keywords"],
   })
+  .refine((d) => Boolean(d.replyContext) || (d.publicReplies?.length ?? 0) > 0, {
+    message: "Send replyContext, or publicReplies to rotate through",
+    path: ["replyContext"],
+  })
   // The link button strips {link} from the text, and the plain-text fallback
   // puts the link where {link} is. Without {link}, the fallback loses the link.
   .refine(
@@ -181,6 +200,15 @@ export const v1CampaignSchema = z
     {
       message: "dmMessage must contain {link} exactly when linkUrl is set",
       path: ["dmMessage"],
+    }
+  )
+  // Without its own prompt the gate uses the generic one in
+  // lib/campaigns/follow-gate.ts; a prompt without the gate would never be sent.
+  .refine(
+    (d) => d.platform !== "instagram" || !d.followPrompt || d.requireFollow,
+    {
+      message: "followPrompt only applies with requireFollow: true",
+      path: ["followPrompt"],
     }
   )
   // Without a label the worker falls back to the tracked link's label, which

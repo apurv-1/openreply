@@ -8,7 +8,10 @@
  *   1. lists the video's newest comments back to the campaign's cursor,
  *   2. walks them oldest first, skipping the channel's own comments, comments
  *      that do not match, and comments that already have a reply,
- *   3. replies with the campaign's least-used text (lib/campaigns/reply-rotation.ts),
+ *   3. replies with a reply written for that comment when the campaign has a
+ *      replyContext (lib/replies/writer.ts), which may also decide to leave the
+ *      comment alone, or else with the campaign's least-used text
+ *      (lib/campaigns/reply-rotation.ts),
  *   4. moves the cursor past every comment that needs no more work.
  *
  * Quota is the main constraint. Every call is reserved against a daily cap in
@@ -32,6 +35,7 @@ import { decryptToken } from "@/lib/meta/oauth";
 import { matchKeywords } from "@/lib/utils/keyword-matcher";
 import { renderMessageWithoutLink } from "@/lib/tracking/message";
 import { reserveYouTubeReply } from "@/lib/campaigns/reply-rotation";
+import { writeReply } from "@/lib/replies/writer";
 import { firstInWindow } from "@/lib/ops/first-in-window";
 import { refreshAccessToken, YouTubeAuthError } from "./oauth";
 import {
@@ -117,6 +121,7 @@ type CampaignStat = {
   examined: number;
   matched: number;
   replied: number;
+  skipped: number;
   failed: number;
   recovered: number;
   warnings: string[];
@@ -306,7 +311,7 @@ async function handleThread(
     select: { id: true, status: true, attempts: true },
   });
 
-  if (log?.status === "SENT") return "done";
+  if (log?.status === "SENT" || log?.status === "SKIPPED") return "done";
   const givenUp = log?.status === "FAILED" && log.attempts >= MAX_ATTEMPTS;
 
   const replied = await channelHasReplied(
@@ -335,6 +340,43 @@ async function handleThread(
     sweep.stopped = "sweep_cap";
     return "stop";
   }
+
+  // A comment with a log row already has its text; a retry posts that again.
+  let written: string | undefined;
+  if (campaign.replyContext && !log) {
+    let decision: Awaited<ReturnType<typeof writeReply>>;
+    try {
+      decision = await writeReply({
+        platform: "youtube",
+        context: campaign.replyContext,
+        comment: text,
+        authorName: comment.snippet.authorDisplayName ?? null,
+      });
+    } catch (error) {
+      // No reply is better than a canned one. The cursor stays before this
+      // comment, so the next sweep asks again.
+      stat.errors.push(error instanceof Error ? error.message : "Unknown error");
+      return "stop";
+    }
+    if (decision.action === "skip") {
+      await prisma.youTubeReplyLog.create({
+        data: {
+          automationId: campaign.id,
+          commentId: comment.id,
+          authorChannelId,
+          authorName: comment.snippet.authorDisplayName ?? null,
+          commentText: text,
+          matchedKeyword,
+          replyText: decision.reason,
+          status: "SKIPPED",
+        },
+      });
+      stat.skipped += 1;
+      return "done";
+    }
+    written = decision.text;
+  }
+
   if (!(await spend(REPLY_COST, sweep))) return "stop";
 
   const { logId, replyText } = await reserveYouTubeReply({
@@ -346,6 +388,7 @@ async function handleThread(
       text,
     },
     matchedKeyword,
+    text: written,
     replies: campaign.publicReplyMessages,
   });
 
@@ -473,7 +516,10 @@ async function sweepCampaign(
 
 async function recordSweep(campaign: Campaign, stat: CampaignStat): Promise<void> {
   const onlyErrors =
-    stat.replied === 0 && stat.failed === 0 && stat.warnings.length === 0;
+    stat.replied === 0 &&
+    stat.skipped === 0 &&
+    stat.failed === 0 &&
+    stat.warnings.length === 0;
   if (onlyErrors && stat.errors.length === 0) return;
   // An error that repeats every sweep, such as a deleted video or comments
   // turned off, would otherwise write an event every few minutes.
@@ -490,7 +536,7 @@ async function recordSweep(campaign: Campaign, stat: CampaignStat): Promise<void
         source: "WORKER",
         level:
           stat.errors.length > 0 || stat.warnings.length > 0 ? "WARNING" : "INFO",
-        message: `YouTube sweep "${stat.campaign}": ${stat.replied} replied, ${stat.failed} failed, ${stat.matched} matched of ${stat.examined} examined`,
+        message: `YouTube sweep "${stat.campaign}": ${stat.replied} replied, ${stat.skipped} skipped, ${stat.failed} failed, ${stat.matched} matched of ${stat.examined} examined`,
         payload: { ...stat },
       },
     })
@@ -526,7 +572,7 @@ export async function pollYouTubeCampaigns(
   for (const campaign of campaigns) {
     const channel = campaign.youtubeChannel;
     if (!channel || !campaign.postId || channel.tokenError) continue;
-    if (campaign.publicReplyMessages.length === 0) continue;
+    if (campaign.publicReplyMessages.length === 0 && !campaign.replyContext) continue;
     const lastPoll = await redis.get(`yt:lastpoll:${campaign.id}`);
     const ageMs = now.getTime() - campaign.createdAt.getTime();
     if (!isDue(lastPoll ? Number(lastPoll) : null, ageMs, now.getTime())) continue;
@@ -566,6 +612,7 @@ export async function pollYouTubeCampaigns(
       examined: 0,
       matched: 0,
       replied: 0,
+      skipped: 0,
       failed: 0,
       recovered: 0,
       warnings: [],

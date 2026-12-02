@@ -3,6 +3,7 @@ import Resend from "next-auth/providers/resend";
 import { PrismaAdapter } from "@auth/prisma-adapter";
 import { prisma } from "@/lib/db/client";
 import { ensureWorkspaceForUser, getPrimaryWorkspace } from "@/lib/workspace";
+import { canSignIn } from "@/lib/auth-gate";
 
 type AdapterPrismaClient = Parameters<typeof PrismaAdapter>[0];
 
@@ -15,6 +16,10 @@ export const authConfig = {
     }),
   ],
   callbacks: {
+    // Sign-up is closed (lib/auth-gate.ts): only existing accounts get a link.
+    async signIn({ user }) {
+      return canSignIn(user.email);
+    },
     async session({ session, user }) {
       if (session.user) {
         session.user.id = user.id;

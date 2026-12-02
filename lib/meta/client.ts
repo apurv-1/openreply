@@ -436,12 +436,45 @@ export interface InstagramParticipant {
   username?: string;
 }
 
+/** CTA on a button/generic template when Meta echoes the message back. */
+export interface InstagramMessageCta {
+  title?: string;
+  type?: string;
+  url?: string;
+}
+
+export interface InstagramMessageAttachment {
+  id?: string;
+  name?: string;
+  file_url?: string;
+  image_data?: { url?: string; preview_url?: string };
+  video_data?: { url?: string };
+  generic_template?: {
+    title?: string;
+    subtitle?: string;
+    cta?: InstagramMessageCta[];
+  };
+}
+
+export interface InstagramMessageShare {
+  name?: string;
+  description?: string;
+  type?: string;
+  link?: string;
+  url?: string;
+}
+
 export interface InstagramMessage {
   id: string;
   created_time?: string;
+  // Empty for button/generic templates — body lives under attachments.
   message?: string;
   from?: InstagramParticipant;
   to?: { data: InstagramParticipant[] };
+  attachments?: { data?: InstagramMessageAttachment[] };
+  shares?: { data?: InstagramMessageShare[] };
+  story?: { link?: string; id?: string };
+  is_unsupported?: boolean;
 }
 
 export interface InstagramConversation {
@@ -449,6 +482,54 @@ export interface InstagramConversation {
   updated_time?: string;
   participants?: { data: InstagramParticipant[] };
   messages?: { data: InstagramMessage[] };
+}
+
+// Fields needed to render both plain text and template/attachment DMs.
+const MESSAGE_LIST_FIELDS =
+  "id,created_time,from,message,attachments,shares{name,description,type},story,is_unsupported";
+const MESSAGE_DETAIL_FIELDS =
+  "id,created_time,from,to,message,attachments,shares{name,description,type},story,is_unsupported";
+
+/**
+ * Human-readable body for inbox UI. Campaign DMs are often button templates:
+ * Meta returns an empty `message` and puts the copy on
+ * `attachments.data[].generic_template.title` (plus CTA button titles).
+ */
+export function getMessageDisplayText(m: InstagramMessage): string {
+  const plain = m.message?.trim();
+  if (plain) return plain;
+
+  for (const att of m.attachments?.data ?? []) {
+    const template = att.generic_template;
+    if (template) {
+      const title = template.title?.trim() || template.subtitle?.trim() || "";
+      const buttons = (template.cta ?? [])
+        .map((c) => c.title?.trim())
+        .filter((t): t is string => Boolean(t));
+      if (title && buttons.length > 0) {
+        return `${title}\n[${buttons.join("] [")}]`;
+      }
+      if (title) return title;
+      if (buttons.length > 0) return `[${buttons.join("] [")}]`;
+      return "Template message";
+    }
+    if (att.image_data) return "Photo";
+    if (att.video_data) return "Video";
+    if (att.file_url || att.name) return att.name?.trim() || "Attachment";
+  }
+
+  const share = m.shares?.data?.[0];
+  if (share) {
+    const label = share.name?.trim() || share.description?.trim();
+    if (label) return label;
+    if (share.type === "reel" || share.type === "ig_reel") return "Shared reel";
+    if (share.type === "post" || share.type === "ig_post") return "Shared post";
+    return "Shared media";
+  }
+
+  if (m.story) return "Story reply";
+  if (m.is_unsupported) return "Unsupported message";
+  return "";
 }
 
 /**
@@ -464,7 +545,7 @@ export async function getConversations(
   url.searchParams.set("platform", "instagram");
   url.searchParams.set(
     "fields",
-    "participants,updated_time,messages.limit(1){message,from,created_time}"
+    `participants,updated_time,messages.limit(1){${MESSAGE_LIST_FIELDS}}`
   );
   url.searchParams.set("limit", "50");
   url.searchParams.set("access_token", accessToken);
@@ -483,7 +564,7 @@ export async function getConversationMessages(
   conversationId: string
 ): Promise<InstagramMessage[]> {
   const url = new URL(`${instagramGraphBase()}/${conversationId}`);
-  url.searchParams.set("fields", "messages{id,created_time,from,to,message}");
+  url.searchParams.set("fields", `messages{${MESSAGE_DETAIL_FIELDS}}`);
   url.searchParams.set("access_token", accessToken);
 
   const response = await fetch(url.toString());

@@ -218,6 +218,11 @@ model Automation {
   publicReplyEnabled Boolean @default(false)
   publicReplyMessage String?
   publicReplyMessages String[] @default([])
+  /// What the post says, for the reply writer (lib/replies/writer.ts). When
+  /// set, comments without a trigger word get a public reply written by the
+  /// model from this context, or none. Instagram comments with a trigger word
+  /// still get a publicReplyMessages line, because those say the DM was sent.
+  replyContext            String?
   isActive       Boolean @default(true)
   wholeWordMatch Boolean @default(true)
   reportShareSlug    String? @unique
@@ -233,6 +238,7 @@ model Automation {
   trackedLinks     TrackedLink[]
   linkClicks       LinkClick[]
   youtubeReplyLogs YouTubeReplyLog[]
+  instagramReplyLogs InstagramReplyLog[]
 
   @@index([workspaceId])
   @@index([instagramAccountId])
@@ -292,11 +298,39 @@ model YouTubeReplyLog {
   authorName      String?
   commentText     String
   matchedKeyword  String?
-  /// The reply template chosen by rotation, before {username} is filled in.
-  /// Recorded before the reply is sent, so a retry posts the same text.
+  /// The reply chosen by rotation or written by the reply writer, before
+  /// {username} is filled in. Recorded before the reply is sent, so a retry
+  /// posts the same text. For a SKIPPED row it is the writer's reason.
   replyText       String
   replyId         String?
   status          YouTubeReplyStatus @default(PENDING)
+  attempts        Int                @default(0)
+  error           String?
+  createdAt       DateTime           @default(now())
+  updatedAt       DateTime           @updatedAt
+
+  automation Automation @relation(fields: [automationId], references: [id], onDelete: Cascade)
+
+  @@unique([automationId, commentId])
+  @@index([automationId, status])
+}
+
+// An ordinary Instagram comment, one without a trigger word, that the reply
+// writer answered in public or chose to leave alone. Comments with a trigger
+// word are in DmLog, because they also get a DM. Kept apart so DM counts and
+// plan limits only ever count DMs.
+model InstagramReplyLog {
+  id            String               @id @default(cuid())
+  automationId  String
+  commentId     String
+  commenterId   String
+  commenterName String?
+  commentText   String
+  /// The reply the writer wrote, recorded before it is sent so a retry posts
+  /// the same text. For a SKIPPED row it is the writer's reason.
+  replyText     String?
+  replyId       String?
+  status        InstagramReplyStatus @default(PENDING)
   attempts        Int                @default(0)
   error           String?
   createdAt       DateTime           @default(now())
@@ -409,6 +443,16 @@ enum YouTubeReplyStatus {
   PENDING
   SENT
   FAILED
+  /// The reply writer chose not to answer this comment.
+  SKIPPED
+}
+
+enum InstagramReplyStatus {
+  PENDING
+  SENT
+  FAILED
+  /// The reply writer chose not to answer this comment.
+  SKIPPED
 }
 
 enum WorkspaceRole {

@@ -16,12 +16,13 @@ const {
   mockFirstCapOfDay,
   mockReserveYouTubeReply,
   mockFirstInWindow,
+  mockWriteReply,
 } = vi.hoisted(() => {
   const redisStore = new Map<string, string>();
   return {
     mockPrisma: {
       automation: { findMany: vi.fn() },
-      youTubeReplyLog: { findUnique: vi.fn(), update: vi.fn() },
+      youTubeReplyLog: { findUnique: vi.fn(), update: vi.fn(), create: vi.fn() },
       youTubeChannel: { updateMany: vi.fn() },
       operationalEvent: { create: vi.fn() },
     },
@@ -38,6 +39,7 @@ const {
     mockFirstCapOfDay: vi.fn(),
     mockReserveYouTubeReply: vi.fn(),
     mockFirstInWindow: vi.fn(),
+    mockWriteReply: vi.fn(),
   };
 });
 
@@ -54,6 +56,7 @@ vi.mock("@/lib/ops/first-in-window", () => ({ firstInWindow: mockFirstInWindow }
 vi.mock("@/lib/campaigns/reply-rotation", () => ({
   reserveYouTubeReply: mockReserveYouTubeReply,
 }));
+vi.mock("@/lib/replies/writer", () => ({ writeReply: mockWriteReply }));
 
 import {
   clearAccessTokenCache,
@@ -191,6 +194,7 @@ beforeEach(() => {
   mockPrisma.automation.findMany.mockResolvedValue([campaign()]);
   mockPrisma.youTubeReplyLog.findUnique.mockResolvedValue(null);
   mockPrisma.youTubeReplyLog.update.mockResolvedValue({});
+  mockPrisma.youTubeReplyLog.create.mockResolvedValue({});
   mockPrisma.youTubeChannel.updateMany.mockResolvedValue({ count: 1 });
   mockPrisma.operationalEvent.create.mockResolvedValue({});
   mockReserveUnits.mockResolvedValue(true);
@@ -637,5 +641,118 @@ describe("pollYouTubeCampaigns", () => {
       ([arg]) => arg.data.level === "WARNING"
     );
     expect(warning?.[0].data.payload.warnings[0]).toContain("without reaching the last poll");
+  });
+});
+
+describe("written replies", () => {
+  const CONTEXT = "The board voted Jensen Huang back as CEO.";
+
+  beforeEach(() => {
+    mockPrisma.automation.findMany.mockResolvedValue([
+      campaign({ replyContext: CONTEXT, publicReplyMessages: [] }),
+    ]);
+    mockReserveYouTubeReply.mockImplementation(
+      async ({ comment, text }: { comment: { commentId: string }; text?: string }) => ({
+        logId: `log_${comment.commentId}`,
+        replyText: text ?? "canned",
+      })
+    );
+  });
+
+  it("posts the reply the writer wrote for that comment", async () => {
+    pages = [{ items: [thread("c1", "2026-11-22T11:10:00Z", "He is the company.")] }];
+    mockWriteReply.mockResolvedValue({
+      action: "reply",
+      text: "The board seems to agree, it brought him back within days.",
+    });
+
+    const summary = await pollYouTubeCampaigns(NOW);
+
+    expect(mockWriteReply).toHaveBeenCalledWith({
+      platform: "youtube",
+      context: CONTEXT,
+      comment: "He is the company.",
+      authorName: "@user_c1",
+    });
+    expect(mockReserveYouTubeReply).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: "The board seems to agree, it brought him back within days.",
+      })
+    );
+    expect(inserted).toEqual([
+      {
+        parentId: "c1",
+        text: "The board seems to agree, it brought him back within days.",
+      },
+    ]);
+    expect(summary.replied).toBe(1);
+  });
+
+  it("records a skip and posts nothing", async () => {
+    pages = [{ items: [thread("c1", "2026-11-22T11:10:00Z", "lol")] }];
+    mockWriteReply.mockResolvedValue({ action: "skip", reason: "joke, nothing to add" });
+
+    await pollYouTubeCampaigns(NOW);
+
+    expect(inserted).toEqual([]);
+    expect(mockReserveYouTubeReply).not.toHaveBeenCalled();
+    expect(mockPrisma.youTubeReplyLog.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        commentId: "c1",
+        status: "SKIPPED",
+        replyText: "joke, nothing to add",
+      }),
+    });
+    // The cursor moves past a skipped comment.
+    expect(redisStore.get("yt:cursor:auto_yt_1")).toBe("2026-11-22T11:10:00.000Z");
+  });
+
+  it("does not ask again about a comment it skipped", async () => {
+    pages = [{ items: [thread("c1", "2026-11-22T11:10:00Z")] }];
+    mockPrisma.youTubeReplyLog.findUnique.mockResolvedValue({
+      id: "log_c1",
+      status: "SKIPPED",
+      attempts: 0,
+    });
+
+    await pollYouTubeCampaigns(NOW);
+
+    expect(mockWriteReply).not.toHaveBeenCalled();
+    expect(inserted).toEqual([]);
+  });
+
+  it("posts nothing and keeps the cursor when the writer fails", async () => {
+    pages = [
+      {
+        items: [
+          thread("c2", "2026-11-22T11:30:00Z"),
+          thread("c1", "2026-11-22T11:10:00Z"),
+        ],
+      },
+    ];
+    mockWriteReply.mockRejectedValue(new Error("ADAPTION_API_KEY is not set"));
+
+    await pollYouTubeCampaigns(NOW);
+
+    expect(inserted).toEqual([]);
+    expect(mockReserveUnits).not.toHaveBeenCalledWith(50, expect.anything());
+    // Stopped at the first comment, so the next sweep starts there again.
+    expect(mockWriteReply).toHaveBeenCalledTimes(1);
+    expect(redisStore.get("yt:cursor:auto_yt_1")).toBeUndefined();
+  });
+
+  it("reuses the text of an earlier attempt without asking the writer", async () => {
+    pages = [{ items: [thread("c1", "2026-11-22T11:10:00Z")] }];
+    mockPrisma.youTubeReplyLog.findUnique.mockResolvedValue({
+      id: "log_c1",
+      status: "FAILED",
+      attempts: 1,
+    });
+    mockReserveYouTubeReply.mockResolvedValue({ logId: "log_c1", replyText: "Earlier text." });
+
+    await pollYouTubeCampaigns(NOW);
+
+    expect(mockWriteReply).not.toHaveBeenCalled();
+    expect(inserted).toEqual([{ parentId: "c1", text: "Earlier text." }]);
   });
 });
