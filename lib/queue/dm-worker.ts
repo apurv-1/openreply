@@ -1,13 +1,13 @@
-import { Worker, type Job } from "bullmq";
-import {
-  getDMQueue,
-  getRedisConnection,
-  POSTBACK_JOB_NAME,
-  type DmQueueJob,
-  type ProcessCommentJob,
-  type ProcessPostbackJob,
-} from "./client";
+/**
+ * The DM job handlers: one Instagram comment, or one tap on an opening DM's
+ * button. lib/queue/runner.ts calls processDmJob for each queue message and
+ * handles retries, so these functions only throw to ask for another try.
+ */
+
+import { enqueueDm } from "./client";
+import type { DmQueueJob, ProcessCommentJob, ProcessPostbackJob } from "./types";
 import { prisma } from "@/lib/db/client";
+import { stringList } from "@/lib/db/json";
 import {
   MetaApiError,
   getUserFollowStatus,
@@ -26,7 +26,7 @@ import {
   releaseWorkspaceDMReservation,
   reserveWorkspaceDMSend,
 } from "@/lib/billing/usage";
-import { recordWorkerAlert } from "@/lib/ops/worker-health";
+import { ContinueLater, hasBudgetFor } from "@/lib/cloudflare/budget";
 import { reserveInstagramPublicReply } from "@/lib/campaigns/reply-rotation";
 import { writeReply } from "@/lib/replies/writer";
 import { asInstagramCampaign } from "@/lib/campaigns/platform";
@@ -41,7 +41,22 @@ import {
   FOLLOW_RECHECK_MESSAGE,
 } from "@/lib/campaigns/follow-gate";
 
-const BACKOFF_DELAYS = [5 * 60 * 1000, 15 * 60 * 1000, 45 * 60 * 1000];
+/**
+ * One run of a DM job. `attemptsMade` counts the failed tries before this one,
+ * as BullMQ's job.attemptsMade did, so DmLog.attempts keeps its meaning.
+ */
+export interface DmJobRun<Data> {
+  id: string;
+  data: Data;
+  attemptsMade: number;
+}
+
+// Subrequests one campaign can need for one comment: the log rows, the reply
+// rotation lock, the usage counter, the rate limiter, the follow check and up
+// to two sends. A comment that matches several campaigns stops before a
+// campaign that might not fit and continues in a new invocation; campaigns
+// already handled are skipped there by their DmLog rows.
+const SUBREQUESTS_PER_CAMPAIGN = 25;
 
 function formatError(error: unknown): string {
   if (error instanceof MetaApiError) {
@@ -92,7 +107,7 @@ function buildInlineLinkFallback(
   return extraUrls.length > 0 ? `${base}\n${extraUrls.join("\n")}` : base;
 }
 
-async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
+async function processComment(job: DmJobRun<ProcessCommentJob>): Promise<void> {
   const {
     instagramAccountId,
     commentId,
@@ -130,16 +145,20 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     orderBy: { createdAt: "asc" },
   });
 
+  let handledOne = false;
   for (const row of automations) {
     const automation = asInstagramCampaign(row);
     if (!automation) continue;
+    if (handledOne && !hasBudgetFor(SUBREQUESTS_PER_CAMPAIGN)) {
+      throw new ContinueLater(`comment ${commentId} matched more campaigns`);
+    }
 
     // "Any word" campaigns fire on every comment; otherwise require a keyword hit.
     const matchResult = automation.matchAnyWord
       ? { matched: true, matchedKeyword: null }
       : matchKeywords(
           commentText,
-          automation.keywords,
+          stringList(automation.keywords),
           automation.wholeWordMatch
         );
 
@@ -168,6 +187,8 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     if (alreadyDmd && (alreadyPublicReplied || !automation.publicReplyEnabled)) {
       continue;
     }
+    // From here this campaign spends real subrequests.
+    handledOne = true;
 
     if (!automation.instagramAccount.accessToken) {
       await prisma.dmLog.upsert({
@@ -263,9 +284,10 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     // Public reply leg — decoupled from the DM and posted first so a DM failure
     // (e.g. a non-follower whose messaging is restricted) never suppresses it.
     // Idempotent across retries via publicReplySentAt.
+    const configuredReplies = stringList(automation.publicReplyMessages);
     const replyPool =
-      automation.publicReplyMessages.length > 0
-        ? automation.publicReplyMessages
+      configuredReplies.length > 0
+        ? configuredReplies
         : automation.publicReplyMessage
           ? [automation.publicReplyMessage]
           : [];
@@ -395,15 +417,14 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
           },
         });
 
-        await getDMQueue().add(
-          "process-comment",
+        await enqueueDm(
           {
-            ...job.data,
-            requeueAttempt: requeueAttempt + 1,
+            name: "process-comment",
+            data: { ...job.data, requeueAttempt: requeueAttempt + 1 },
           },
           {
-            delay: rateLimit.requeueDelayMs,
-            jobId: `comment_${instagramAccountId}_${commentId}_retry_${requeueAttempt + 1}`,
+            id: `comment_${instagramAccountId}_${commentId}_retry_${requeueAttempt + 1}`,
+            delayMs: rateLimit.requeueDelayMs,
           }
         );
         continue;
@@ -658,7 +679,7 @@ async function replyToOrdinaryComment(
  * The postback payload is `reveal:<automationId>`; the sender is the user's
  * IGSID (same id as their comment author id), which we DM directly.
  */
-async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
+async function processPostback(job: DmJobRun<ProcessPostbackJob>): Promise<void> {
   const { instagramAccountId, userId, payload, fallback } = job.data;
 
   const isFollowCheck = payload.startsWith("followcheck:");
@@ -887,49 +908,40 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
   }
 }
 
-async function processJob(job: Job<DmQueueJob>): Promise<void> {
-  if (job.name === POSTBACK_JOB_NAME) {
-    return processPostback(job as Job<ProcessPostbackJob>);
+export async function processDmJob(
+  id: string,
+  job: DmQueueJob,
+  attemptsMade: number
+): Promise<void> {
+  if (job.name === "process-postback") {
+    return processPostback({ id, data: job.data, attemptsMade });
   }
-  return processComment(job as Job<ProcessCommentJob>);
+  return processComment({ id, data: job.data, attemptsMade });
 }
 
-async function recordWorkerFailure(
-  job: Job<DmQueueJob> | undefined,
+/** Records a job that failed for good, so it shows on the diagnostics page. */
+export async function recordDmJobFailure(
+  id: string,
+  job: DmQueueJob,
+  attemptsMade: number,
   error: Error
-) {
+): Promise<void> {
   try {
-    const instagramAccountId = job?.data.instagramAccountId;
-    const commentId =
-      job && "commentId" in job.data ? job.data.commentId : null;
-    const account = instagramAccountId
-      ? await prisma.instagramAccount.findUnique({
-          where: { instagramId: instagramAccountId },
-          select: { workspaceId: true },
-        })
-      : null;
+    const instagramAccountId = job.data.instagramAccountId;
+    const commentId = job.name === "process-comment" ? job.data.commentId : null;
+    const account = await prisma.instagramAccount.findUnique({
+      where: { instagramId: instagramAccountId },
+      select: { workspaceId: true },
+    });
 
     await prisma.operationalEvent.create({
       data: {
         workspaceId: account?.workspaceId ?? null,
         source: "WORKER",
         level: "ERROR",
-        message: `DM worker job ${job?.id ?? "unknown"} failed: ${error.message}`,
-        payload: {
-          jobId: job?.id ?? null,
-          attemptsMade: job?.attemptsMade ?? null,
-          instagramAccountId: instagramAccountId ?? null,
-          commentId,
-        },
+        message: `DM worker job ${id} failed: ${error.message}`,
+        payload: { jobId: id, attemptsMade, instagramAccountId, commentId },
       },
-    });
-
-    await recordWorkerAlert({
-      level: "error",
-      message: error.message,
-      jobId: job?.id,
-      instagramAccountId,
-      commentId: commentId ?? undefined,
     });
   } catch (recordError) {
     console.error(
@@ -938,52 +950,3 @@ async function recordWorkerFailure(
     );
   }
 }
-
-export function createDMWorker(): Worker<DmQueueJob> {
-  const worker = new Worker<DmQueueJob>(
-    "dm-processing",
-    processJob,
-    {
-      connection: getRedisConnection(),
-      concurrency: 5,
-      settings: {
-        backoffStrategy: (attemptsMade: number) =>
-          BACKOFF_DELAYS[Math.min(attemptsMade - 1, BACKOFF_DELAYS.length - 1)],
-      },
-    }
-  );
-
-  worker.on("completed", (job) => {
-    console.log(`[DM Worker] Job ${job.id} completed`);
-  });
-
-  worker.on("failed", (job, err) => {
-    console.error(
-      `[DM Worker] Job ${job?.id} failed (attempt ${job?.attemptsMade}):`,
-      err.message
-    );
-    void recordWorkerFailure(job, err);
-  });
-
-  worker.on("error", (err) => {
-    console.error("[DM Worker] Worker error:", err.message);
-    void prisma.operationalEvent
-      .create({
-        data: {
-          source: "WORKER",
-          level: "ERROR",
-          message: `DM worker process error: ${err.message}`,
-          payload: { name: err.name },
-        },
-      })
-      .catch((recordError) => {
-        console.error(
-          "[DM Worker] Failed to record worker process error:",
-          formatError(recordError)
-        );
-      });
-  });
-
-  return worker;
-}
-

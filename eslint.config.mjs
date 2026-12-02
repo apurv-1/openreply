@@ -12,6 +12,10 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Generated: the Prisma client and the OpenNext and Wrangler build output.
+    "app/generated/**",
+    ".open-next/**",
+    ".wrangler/**",
   ]),
 ]);
 

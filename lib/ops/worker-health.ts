@@ -1,96 +1,86 @@
-import { getRedisConnection } from "@/lib/queue/client";
+/**
+ * Whether the background side of openreply is running.
+ *
+ * On Cloudflare there is no long-running worker to send heartbeats. Instead
+ * the cron tick and each queue consumer record when they last ran, in the
+ * "ops" Coordinator. The tick runs every 15 minutes whatever else happens, so
+ * it is the health signal; the queue times show when work last went through.
+ */
 
-const WORKER_HEALTH_KEY = "health:worker:dm";
-const WORKER_ALERTS_KEY = "alerts:worker:dm";
-const WORKER_HEARTBEAT_TTL_SECONDS = 120;
+import { coordinator } from "@/lib/cloudflare/coordinator";
+import { prisma } from "@/lib/db/client";
+import type { QueueName } from "@/lib/queue/types";
 
-export interface WorkerHeartbeat {
-  status: "running";
-  worker: "dm";
-  pid: number;
-  hostname?: string;
-  startedAt?: string;
-  checkedAt: string;
+export const OPS_SCOPE = "ops";
+const HEARTBEAT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+// Three missed ticks of the 15-minute cron.
+const CRON_STALE_MS = 50 * 60 * 1000;
+
+export type HeartbeatSource = "cron" | QueueName;
+
+export function heartbeatKey(source: HeartbeatSource): string {
+  return `heartbeat:${source}`;
+}
+
+export async function recordJobHeartbeat(source: HeartbeatSource): Promise<void> {
+  await coordinator(OPS_SCOPE).put(
+    heartbeatKey(source),
+    new Date().toISOString(),
+    HEARTBEAT_TTL_MS
+  );
 }
 
 export interface WorkerHealth {
   healthy: boolean;
-  heartbeat: WorkerHeartbeat | null;
+  /** Age of the last cron tick. */
   ageMs: number | null;
+  heartbeat: { checkedAt: string } | null;
+  lastRuns: Record<HeartbeatSource, string | null>;
+}
+
+export async function getWorkerHealth(): Promise<WorkerHealth> {
+  const ops = coordinator(OPS_SCOPE);
+  const [cron, dm, jobs] = await Promise.all([
+    ops.get(heartbeatKey("cron")),
+    ops.get(heartbeatKey("dm")),
+    ops.get(heartbeatKey("jobs")),
+  ]);
+  const ageMs = cron ? Date.now() - Date.parse(cron) : null;
+  return {
+    healthy: ageMs !== null && ageMs <= CRON_STALE_MS,
+    ageMs,
+    heartbeat: cron ? { checkedAt: cron } : null,
+    lastRuns: { cron, dm, jobs },
+  };
 }
 
 export interface WorkerAlert {
   level: "warning" | "error";
   message: string;
   jobId?: string;
-  instagramAccountId?: string;
   commentId?: string;
   createdAt: string;
 }
 
-function parseJson<T>(value: string | null): T | null {
-  if (!value) return null;
-  try {
-    return JSON.parse(value) as T;
-  } catch {
-    return null;
-  }
-}
-
-export async function recordWorkerHeartbeat(
-  heartbeat: Omit<WorkerHeartbeat, "checkedAt" | "status" | "worker">
-) {
-  const payload: WorkerHeartbeat = {
-    ...heartbeat,
-    status: "running",
-    worker: "dm",
-    checkedAt: new Date().toISOString(),
-  };
-
-  await getRedisConnection().set(
-    WORKER_HEALTH_KEY,
-    JSON.stringify(payload),
-    "EX",
-    WORKER_HEARTBEAT_TTL_SECONDS
-  );
-}
-
-export async function getWorkerHealth(): Promise<WorkerHealth> {
-  const heartbeat = parseJson<WorkerHeartbeat>(
-    await getRedisConnection().get(WORKER_HEALTH_KEY)
-  );
-
-  if (!heartbeat) {
-    return { healthy: false, heartbeat: null, ageMs: null };
-  }
-
-  const ageMs = Date.now() - new Date(heartbeat.checkedAt).getTime();
-  return {
-    healthy: ageMs <= WORKER_HEARTBEAT_TTL_SECONDS * 1000,
-    heartbeat,
-    ageMs,
-  };
-}
-
-export async function recordWorkerAlert(alert: Omit<WorkerAlert, "createdAt">) {
-  const payload: WorkerAlert = {
-    ...alert,
-    createdAt: new Date().toISOString(),
-  };
-
-  const redis = getRedisConnection();
-  await redis.lpush(WORKER_ALERTS_KEY, JSON.stringify(payload));
-  await redis.ltrim(WORKER_ALERTS_KEY, 0, 24);
-}
-
+/** The latest job failures, from the events the job runner records. */
 export async function getWorkerAlerts(limit = 10): Promise<WorkerAlert[]> {
-  const values = await getRedisConnection().lrange(
-    WORKER_ALERTS_KEY,
-    0,
-    Math.max(0, limit - 1)
-  );
-
-  return values
-    .map((value) => parseJson<WorkerAlert>(value))
-    .filter((value): value is WorkerAlert => Boolean(value));
+  const events = await prisma.operationalEvent.findMany({
+    where: { source: "WORKER", level: { in: ["ERROR", "WARNING"] } },
+    orderBy: { createdAt: "desc" },
+    take: limit,
+    select: { level: true, message: true, payload: true, createdAt: true },
+  });
+  return events.map((event) => {
+    const payload =
+      event.payload && typeof event.payload === "object" && !Array.isArray(event.payload)
+        ? (event.payload as Record<string, unknown>)
+        : {};
+    return {
+      level: event.level === "ERROR" ? "error" : "warning",
+      message: event.message,
+      jobId: typeof payload.jobId === "string" ? payload.jobId : undefined,
+      commentId: typeof payload.commentId === "string" ? payload.commentId : undefined,
+      createdAt: event.createdAt.toISOString(),
+    };
+  });
 }

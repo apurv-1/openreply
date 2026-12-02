@@ -45,8 +45,10 @@ export function createPkcePair(): { verifier: string; challenge: string } {
 
 /** How long a sign-in attempt's verifier is kept: the signed state's own limit. */
 export const VERIFIER_TTL_SECONDS = 600;
+/** The Coordinator scope that holds PKCE verifiers until the callback. */
+export const OAUTH_SCOPE = "oauth";
 
-/** Redis key for the PKCE verifier of one sign-in attempt. */
+/** Coordinator key for the PKCE verifier of one sign-in attempt. */
 export function verifierKey(state: string): string {
   return `yt:oauth:${createHash("sha256").update(state).digest("hex")}`;
 }

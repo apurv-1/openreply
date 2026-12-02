@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { stringList } from "@/lib/db/json";
 import type { z } from "zod";
 import type { Automation, Prisma } from "@/app/generated/prisma/client";
 import { getCurrentWorkspaceId } from "@/lib/auth";
@@ -502,7 +503,7 @@ async function updateYouTubeCampaign(
 
   const matchAnyWord = input.matchAnyWord ?? existing.matchAnyWord;
   const keywords =
-    input.matchAnyWord === true ? [] : input.keywords ?? existing.keywords;
+    input.matchAnyWord === true ? [] : input.keywords ?? stringList(existing.keywords);
   if (!matchAnyWord && keywords.length === 0) {
     return NextResponse.json(
       { success: false, error: "Add at least one keyword, or match any word" },

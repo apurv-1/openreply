@@ -22,31 +22,31 @@ export async function acceptPendingInvitationsForUser(
   });
 
   for (const invitation of invitations) {
-    await prisma.$transaction([
-      prisma.workspaceMember.upsert({
-        where: {
-          workspaceId_userId: {
-            workspaceId: invitation.workspaceId,
-            userId,
-          },
-        },
-        create: {
+    // D1 has no transactions. Both writes are idempotent, so a retry after a
+    // failure between them finishes the job.
+    await prisma.workspaceMember.upsert({
+      where: {
+        workspaceId_userId: {
           workspaceId: invitation.workspaceId,
           userId,
-          role: invitation.role,
         },
-        update: {
-          role: invitation.role,
-        },
-      }),
-      prisma.workspaceInvitation.update({
-        where: { id: invitation.id },
-        data: {
-          status: "ACCEPTED",
-          acceptedAt: now,
-        },
-      }),
-    ]);
+      },
+      create: {
+        workspaceId: invitation.workspaceId,
+        userId,
+        role: invitation.role,
+      },
+      update: {
+        role: invitation.role,
+      },
+    });
+    await prisma.workspaceInvitation.update({
+      where: { id: invitation.id },
+      data: {
+        status: "ACCEPTED",
+        acceptedAt: now,
+      },
+    });
   }
 }
 

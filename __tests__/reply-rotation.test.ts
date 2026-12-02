@@ -4,13 +4,9 @@
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-const { mockTx, mockPrisma, calls } = vi.hoisted(() => {
+const { mockPrisma, mockWithLock, calls } = vi.hoisted(() => {
   const calls: string[] = [];
-  const mockTx = {
-    $queryRaw: vi.fn(async () => {
-      calls.push("lock");
-      return [{ "?column?": 1 }];
-    }),
+  const mockPrisma = {
     dmLog: {
       findUnique: vi.fn(),
       groupBy: vi.fn(),
@@ -23,13 +19,22 @@ const { mockTx, mockPrisma, calls } = vi.hoisted(() => {
       create: vi.fn(),
     },
   };
-  const mockPrisma = {
-    $transaction: vi.fn(async (fn: (tx: typeof mockTx) => unknown) => fn(mockTx)),
-  };
-  return { mockTx, mockPrisma, calls };
+  // Records the lock and its release around the guarded work.
+  const mockWithLock = vi.fn(
+    async (scope: string, lock: string, fn: () => Promise<unknown>) => {
+      calls.push(`lock ${scope} ${lock}`);
+      try {
+        return await fn();
+      } finally {
+        calls.push("unlock");
+      }
+    }
+  );
+  return { mockPrisma, mockWithLock, calls };
 });
 
 vi.mock("@/lib/db/client", () => ({ prisma: mockPrisma }));
+vi.mock("@/lib/cloudflare/coordinator", () => ({ withLock: mockWithLock }));
 
 import {
   chooseLeastUsed,
@@ -92,15 +97,18 @@ describe("reserveInstagramPublicReply", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     calls.length = 0;
-    mockTx.dmLog.findUnique.mockResolvedValue({ publicReplyText: null });
-    mockTx.dmLog.groupBy.mockImplementation(async () => {
+    mockPrisma.dmLog.findUnique.mockImplementation(async () => {
+      calls.push("read");
+      return { publicReplyText: null };
+    });
+    mockPrisma.dmLog.groupBy.mockImplementation(async () => {
       calls.push("groupBy");
       return [
         { publicReplyText: "first", _count: { _all: 2 } },
         { publicReplyText: "second", _count: { _all: 1 } },
       ];
     });
-    mockTx.dmLog.update.mockResolvedValue({});
+    mockPrisma.dmLog.update.mockResolvedValue({});
   });
 
   it("locks the campaign, counts usage, and records the least-used text", async () => {
@@ -111,20 +119,14 @@ describe("reserveInstagramPublicReply", () => {
     });
 
     expect(chosen).toBe("third");
-    expect(calls).toEqual(["lock", "groupBy"]);
-    const lockCall = mockTx.$queryRaw.mock.calls[0] as unknown as [
-      TemplateStringsArray,
-      string,
-    ];
-    expect(lockCall[0].join("?")).toContain("pg_advisory_xact_lock(hashtext(?))");
-    expect(lockCall[1]).toBe("reply:auto_1");
-    expect(mockTx.dmLog.groupBy).toHaveBeenCalledWith(
+    expect(calls).toEqual(["lock reply:auto_1 choose", "read", "groupBy", "unlock"]);
+    expect(mockPrisma.dmLog.groupBy).toHaveBeenCalledWith(
       expect.objectContaining({
         by: ["publicReplyText"],
         where: { automationId: "auto_1", publicReplyText: { not: null } },
       })
     );
-    expect(mockTx.dmLog.update).toHaveBeenCalledWith({
+    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith({
       where: {
         automationId_commentId: {
           automationId: "auto_1",
@@ -136,7 +138,10 @@ describe("reserveInstagramPublicReply", () => {
   });
 
   it("returns the stored text on a retry without a new pick", async () => {
-    mockTx.dmLog.findUnique.mockResolvedValue({ publicReplyText: "stored" });
+    mockPrisma.dmLog.findUnique.mockImplementation(async () => {
+      calls.push("read");
+      return { publicReplyText: "stored" };
+    });
 
     const chosen = await reserveInstagramPublicReply({
       automationId: "auto_1",
@@ -145,9 +150,9 @@ describe("reserveInstagramPublicReply", () => {
     });
 
     expect(chosen).toBe("stored");
-    expect(calls).toEqual(["lock"]);
-    expect(mockTx.dmLog.groupBy).not.toHaveBeenCalled();
-    expect(mockTx.dmLog.update).not.toHaveBeenCalled();
+    expect(calls).toEqual(["lock reply:auto_1 choose", "read", "unlock"]);
+    expect(mockPrisma.dmLog.groupBy).not.toHaveBeenCalled();
+    expect(mockPrisma.dmLog.update).not.toHaveBeenCalled();
   });
 });
 
@@ -165,15 +170,18 @@ describe("reserveYouTubeReply", () => {
   });
 
   it("creates a PENDING row with the least-used text, counting PENDING and SENT", async () => {
-    mockTx.youTubeReplyLog.findUnique.mockResolvedValue(null);
-    mockTx.youTubeReplyLog.groupBy.mockImplementation(async () => {
+    mockPrisma.youTubeReplyLog.findUnique.mockImplementation(async () => {
+      calls.push("read");
+      return null;
+    });
+    mockPrisma.youTubeReplyLog.groupBy.mockImplementation(async () => {
       calls.push("groupBy");
       return [
         { replyText: "a", _count: { _all: 2 } },
         { replyText: "b", _count: { _all: 1 } },
       ];
     });
-    mockTx.youTubeReplyLog.create.mockResolvedValue({ id: "log_1" });
+    mockPrisma.youTubeReplyLog.create.mockResolvedValue({ id: "log_1" });
 
     const result = await reserveYouTubeReply({
       automationId: "auto_1",
@@ -183,14 +191,13 @@ describe("reserveYouTubeReply", () => {
     });
 
     expect(result).toEqual({ logId: "log_1", replyText: "c" });
-    expect(calls).toEqual(["lock", "groupBy"]);
-    expect(mockTx.$queryRaw.mock.calls[0]).toContain("reply:auto_1");
-    expect(mockTx.youTubeReplyLog.groupBy).toHaveBeenCalledWith(
+    expect(calls).toEqual(["lock reply:auto_1 choose", "read", "groupBy", "unlock"]);
+    expect(mockPrisma.youTubeReplyLog.groupBy).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { automationId: "auto_1", status: { in: ["PENDING", "SENT"] } },
       })
     );
-    expect(mockTx.youTubeReplyLog.create).toHaveBeenCalledWith(
+    expect(mockPrisma.youTubeReplyLog.create).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({
           automationId: "auto_1",
@@ -205,7 +212,7 @@ describe("reserveYouTubeReply", () => {
   });
 
   it("reuses the stored text on a retry and moves a FAILED row back to PENDING", async () => {
-    mockTx.youTubeReplyLog.findUnique.mockResolvedValue({
+    mockPrisma.youTubeReplyLog.findUnique.mockResolvedValue({
       id: "log_9",
       replyText: "b",
       status: "FAILED",
@@ -219,9 +226,9 @@ describe("reserveYouTubeReply", () => {
     });
 
     expect(result).toEqual({ logId: "log_9", replyText: "b" });
-    expect(mockTx.youTubeReplyLog.groupBy).not.toHaveBeenCalled();
-    expect(mockTx.youTubeReplyLog.create).not.toHaveBeenCalled();
-    expect(mockTx.youTubeReplyLog.update).toHaveBeenCalledWith({
+    expect(mockPrisma.youTubeReplyLog.groupBy).not.toHaveBeenCalled();
+    expect(mockPrisma.youTubeReplyLog.create).not.toHaveBeenCalled();
+    expect(mockPrisma.youTubeReplyLog.update).toHaveBeenCalledWith({
       where: { id: "log_9" },
       data: { status: "PENDING" },
     });

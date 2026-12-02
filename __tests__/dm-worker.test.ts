@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 const {
   mockPrisma,
@@ -12,7 +12,7 @@ const {
   mockDecryptToken,
   mockMatchKeywords,
   mockReserveDMSlot,
-  mockQueueAdd,
+  mockEnqueueDm,
   mockReserveWorkspaceDMSend,
   mockReleaseWorkspaceDMReservation,
   mockSendCommentReply,
@@ -53,7 +53,7 @@ const {
   mockDecryptToken: vi.fn(),
   mockMatchKeywords: vi.fn(),
   mockReserveDMSlot: vi.fn(),
-  mockQueueAdd: vi.fn(),
+  mockEnqueueDm: vi.fn(),
   mockReserveWorkspaceDMSend: vi.fn(),
   mockReleaseWorkspaceDMReservation: vi.fn(),
   mockSendCommentReply: vi.fn(),
@@ -112,32 +112,12 @@ vi.mock("@/lib/campaigns/reply-rotation", () => ({
 
 vi.mock("@/lib/replies/writer", () => ({ writeReply: mockWriteReply }));
 
-vi.mock("@/lib/ops/worker-health", () => ({
-  recordWorkerAlert: vi.fn(),
-}));
-
 vi.mock("@/lib/queue/client", () => ({
-  getDMQueue: () => ({
-    add: mockQueueAdd,
-  }),
-  getRedisConnection: vi.fn(),
-  POSTBACK_JOB_NAME: "process-postback",
+  enqueueDm: mockEnqueueDm,
 }));
 
-vi.mock("bullmq", () => {
-  function MockWorker(_name: string, processor: unknown) {
-    (global as Record<string, unknown>).__dmWorkerProcessor = processor;
-    return {
-      on: vi.fn(),
-      close: vi.fn(),
-    };
-  }
-  return {
-    Worker: MockWorker,
-  };
-});
-
-import { createDMWorker } from "../lib/queue/dm-worker";
+import { processDmJob, recordDmJobFailure } from "../lib/queue/dm-worker";
+import { ContinueLater } from "../lib/cloudflare/budget";
 import {
   DEFAULT_FOLLOW_BUTTON,
   DEFAULT_FOLLOW_PROMPT,
@@ -185,19 +165,23 @@ const mockJobData = {
   mediaId: "media_101",
 };
 
-function getProcessor(): (job: {
+type TestJob = {
   name?: string;
   data: typeof mockJobData | Record<string, unknown>;
   id: string;
   attemptsMade: number;
-}) => Promise<void> {
-  createDMWorker();
-  return (global as Record<string, unknown>).__dmWorkerProcessor as (job: {
-    name?: string;
-    data: typeof mockJobData | Record<string, unknown>;
-    id: string;
-    attemptsMade: number;
-  }) => Promise<void>;
+};
+
+/** Runs a job the way lib/queue/runner.ts does: id, { name, data }, attemptsMade. */
+function getProcessor(): (job: TestJob) => Promise<void> {
+  return (job) =>
+    processDmJob(
+      job.id,
+      { name: job.name ?? "process-comment", data: job.data } as Parameters<
+        typeof processDmJob
+      >[1],
+      job.attemptsMade
+    );
 }
 
 function createMockJob(data = mockJobData) {
@@ -438,16 +422,18 @@ describe("DM Worker — Full Pipeline", () => {
       usagePeriodStart
     );
     expect(mockSendPrivateReply).not.toHaveBeenCalled();
-    expect(mockQueueAdd).toHaveBeenCalledWith(
-      "process-comment",
-      expect.objectContaining({
-        commentId: "comment_555",
-        requeueAttempt: 1,
-      }),
-      expect.objectContaining({
-        delay: 1800000,
-        jobId: "comment_ig_456_comment_555_retry_1",
-      })
+    expect(mockEnqueueDm).toHaveBeenCalledWith(
+      {
+        name: "process-comment",
+        data: expect.objectContaining({
+          commentId: "comment_555",
+          requeueAttempt: 1,
+        }),
+      },
+      {
+        id: "comment_ig_456_comment_555_retry_1",
+        delayMs: 1800000,
+      }
     );
   });
 
@@ -1079,5 +1065,152 @@ describe("DM Worker - ordinary comments", () => {
     );
     expect(mockSendPrivateReply).toHaveBeenCalled();
     expect(mockPrisma.instagramReplyLog.create).not.toHaveBeenCalled();
+  });
+});
+
+describe("DM Worker - rate-limit requeue", () => {
+  it("numbers each requeue from the job's own requeueAttempt", async () => {
+    mockReserveDMSlot.mockResolvedValue({
+      allowed: false,
+      currentCount: 750,
+      remainingDMs: 0,
+      shouldRequeue: true,
+      requeueDelayMs: 1800000,
+      shouldSkip: false,
+      reserved: false,
+    });
+
+    await getProcessor()(createMockJob({ ...mockJobData, requeueAttempt: 1 } as typeof mockJobData));
+
+    expect(mockReserveDMSlot).toHaveBeenCalledWith("ig_456", 1);
+    expect(mockEnqueueDm).toHaveBeenCalledWith(
+      {
+        name: "process-comment",
+        data: expect.objectContaining({ requeueAttempt: 2 }),
+      },
+      { id: "comment_ig_456_comment_555_retry_2", delayMs: 1800000 }
+    );
+  });
+});
+
+describe("DM Worker - subrequest budget", () => {
+  const BUDGET = Symbol.for("openreply.subrequest-budget");
+  const globals = globalThis as Record<symbol, unknown>;
+
+  function stubBudget(remaining: number) {
+    globals[BUDGET] = () => ({ limit: 50, used: 50 - remaining, remaining: () => remaining });
+  }
+
+  afterEach(() => {
+    delete globals[BUDGET];
+  });
+
+  const second = { ...mockAutomation, id: "auto_second" };
+
+  it("handles every matching campaign when no budget is counted", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([mockAutomation, second]);
+
+    await getProcessor()(createMockJob());
+
+    expect(mockSendPrivateReply).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops before a second campaign that might not fit, after the first did its work", async () => {
+    stubBudget(10);
+    mockPrisma.automation.findMany.mockResolvedValue([mockAutomation, second]);
+
+    await expect(getProcessor()(createMockJob())).rejects.toBeInstanceOf(ContinueLater);
+
+    // The first campaign went out; the second waits for the next invocation.
+    expect(mockSendPrivateReply).toHaveBeenCalledTimes(1);
+    expect(mockPrisma.dmLog.findUnique).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not count a campaign that had nothing left to do", async () => {
+    stubBudget(10);
+    mockPrisma.automation.findMany.mockResolvedValue([mockAutomation, second]);
+    // The first campaign already sent its DM on an earlier run.
+    mockPrisma.dmLog.findUnique
+      .mockResolvedValueOnce({ status: "SENT", publicReplySentAt: null })
+      .mockResolvedValue(null);
+
+    await getProcessor()(createMockJob());
+
+    expect(mockSendPrivateReply).toHaveBeenCalledTimes(1);
+  });
+
+  it("carries on while enough budget is left", async () => {
+    stubBudget(40);
+    mockPrisma.automation.findMany.mockResolvedValue([mockAutomation, second]);
+
+    await getProcessor()(createMockJob());
+
+    expect(mockSendPrivateReply).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("recordDmJobFailure", () => {
+  it("records an ERROR event with the job's id, attempts and comment", async () => {
+    await recordDmJobFailure(
+      "comment_ig_456_comment_555",
+      { name: "process-comment", data: mockJobData },
+      3,
+      new Error("Meta said no")
+    );
+
+    expect(mockPrisma.instagramAccount.findUnique).toHaveBeenCalledWith({
+      where: { instagramId: "ig_456" },
+      select: { workspaceId: true },
+    });
+    expect(mockPrisma.operationalEvent.create).toHaveBeenCalledWith({
+      data: {
+        workspaceId: "workspace_123",
+        source: "WORKER",
+        level: "ERROR",
+        message: "DM worker job comment_ig_456_comment_555 failed: Meta said no",
+        payload: {
+          jobId: "comment_ig_456_comment_555",
+          attemptsMade: 3,
+          instagramAccountId: "ig_456",
+          commentId: "comment_555",
+        },
+      },
+    });
+  });
+
+  it("records a postback failure without a comment id", async () => {
+    mockPrisma.instagramAccount.findUnique.mockResolvedValue(null);
+
+    await recordDmJobFailure(
+      "postback_1",
+      {
+        name: "process-postback",
+        data: { instagramAccountId: "ig_456", userId: "u_1", payload: "reveal:auto_789" },
+      },
+      3,
+      new Error("boom")
+    );
+
+    expect(mockPrisma.operationalEvent.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        workspaceId: null,
+        payload: expect.objectContaining({ jobId: "postback_1", commentId: null }),
+      }),
+    });
+  });
+
+  it("never throws when the event cannot be written", async () => {
+    mockPrisma.operationalEvent.create.mockRejectedValue(new Error("D1 down"));
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+
+    await expect(
+      recordDmJobFailure(
+        "job_1",
+        { name: "process-comment", data: mockJobData },
+        3,
+        new Error("boom")
+      )
+    ).resolves.toBeUndefined();
+    error.mockRestore();
   });
 });

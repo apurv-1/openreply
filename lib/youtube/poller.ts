@@ -14,11 +14,18 @@
  *      (lib/campaigns/reply-rotation.ts),
  *   4. moves the cursor past every comment that needs no more work.
  *
- * Quota is the main constraint. Every call is reserved against a daily cap in
- * Redis first (lib/youtube/quota.ts), a sweep sends at most
- * YOUTUBE_MAX_REPLIES_PER_SWEEP replies, and older campaigns are polled less
- * often. When a sweep stops early, the cursor stays before the first comment
- * it did not handle, so the next sweep returns to it.
+ * Quota is the main constraint. Every call is reserved against a daily cap
+ * first (lib/youtube/quota.ts), a sweep sends at most
+ * YOUTUBE_MAX_REPLIES_PER_SWEEP replies across all its campaigns, and older
+ * campaigns are polled less often. When a sweep stops early, the cursor stays
+ * before the first comment it did not handle, so the next sweep returns to it.
+ *
+ * On Cloudflare a sweep is one queue job per due campaign (lib/jobs/run.ts):
+ * the hourly tick lists the due campaigns with dueYouTubeCampaigns, and each
+ * campaign runs in its own invocation with sweepYouTubeCampaign. A campaign
+ * that runs low on the invocation's subrequest budget saves its cursor and
+ * continues in a new invocation (ContinueLater). The cursor and poll times
+ * are in YouTubePollState.
  *
  * Templated replies on every comment can be held by YouTube's spam filters.
  * Rotation, the per-sweep cap and the cadence keep the pattern varied and
@@ -30,7 +37,9 @@ import type {
   YouTubeChannel,
 } from "@/app/generated/prisma/client";
 import { prisma } from "@/lib/db/client";
-import { getRedisConnection } from "@/lib/queue/client";
+import { stringList } from "@/lib/db/json";
+import { coordinator } from "@/lib/cloudflare/coordinator";
+import { ContinueLater, hasBudgetFor } from "@/lib/cloudflare/budget";
 import { decryptToken } from "@/lib/meta/oauth";
 import { matchKeywords } from "@/lib/utils/keyword-matcher";
 import { renderMessageWithoutLink } from "@/lib/tracking/message";
@@ -67,8 +76,17 @@ const MAX_REPLY_PAGES = 5;
 export const MAX_ATTEMPTS = 3;
 // A new campaign also covers comments made shortly before it was created.
 const LOOKBACK_HOURS = Number(process.env.COMMENT_POLL_LOOKBACK_HOURS ?? 72);
-// Cursor and last-poll keys outlive the slowest cadence many times over.
-const STATE_TTL_SECONDS = 30 * 24 * 60 * 60;
+// The per-sweep reply counter outlives any sweep.
+const SWEEP_COUNTER_TTL_MS = 6 * HOUR_MS;
+// Subrequests kept back for the end of a campaign's run: the cursor and poll
+// state writes, the sweep event, and the job runner's own bookkeeping.
+const FINISH_RESERVE = 8;
+// Subrequests one comment can take: its log row, the reply writer, the quota
+// and sweep-cap reservations, the reply rotation, the reply and its log write.
+const PER_COMMENT = 14;
+// Each extra page of replies read when checking an earlier attempt: the quota
+// reservation and the request.
+const PER_REPLY_PAGE = 2;
 // Sweeps run on a fixed interval and take a moment, so a campaign polled at
 // the previous sweep counts as due a little early instead of one sweep late.
 const DUE_SLACK_MS = MINUTE_MS;
@@ -110,8 +128,8 @@ type Campaign = Automation & { youtubeChannel: YouTubeChannel | null };
 
 type Sweep = {
   now: Date;
-  replies: number;
-  maxReplies: number;
+  /** Shared by every campaign of one hourly sweep, for the reply cap. */
+  id: string;
   /** Why the sweep stopped early, or null while it can go on. */
   stopped: null | "sweep_cap" | "quota_cap" | "quota_exceeded";
 };
@@ -128,9 +146,9 @@ type CampaignStat = {
   errors: string[];
 };
 
-export type YouTubeSweepSummary = {
-  campaigns: number;
-  polled: number;
+export type CampaignSweepResult = {
+  /** False when the campaign was skipped: inactive, no channel or token. */
+  polled: boolean;
   replied: number;
   failed: number;
   stopped: Sweep["stopped"];
@@ -259,6 +277,9 @@ async function channelHasReplied(
   const parentId = thread.snippet.topLevelComment.id;
   let pageToken: string | undefined;
   for (let page = 0; page < MAX_REPLY_PAGES; page += 1) {
+    if (!hasBudgetFor(PER_REPLY_PAGE + PER_COMMENT + FINISH_RESERVE)) {
+      throw new ContinueLater("YouTube reply check needs a fresh budget");
+    }
     if (!(await spend(LIST_COST, sweep))) return null;
     let result: Awaited<ReturnType<typeof listReplies>>;
     try {
@@ -295,7 +316,7 @@ async function handleThread(
   const text = comment.snippet.textDisplay ?? comment.snippet.textOriginal ?? "";
   let matchedKeyword: string | null = null;
   if (!campaign.matchAnyWord) {
-    const match = matchKeywords(text, campaign.keywords, campaign.wholeWordMatch);
+    const match = matchKeywords(text, stringList(campaign.keywords), campaign.wholeWordMatch);
     if (!match.matched) return "done";
     matchedKeyword = match.matchedKeyword;
   }
@@ -336,7 +357,7 @@ async function handleThread(
   }
   if (givenUp) return "done";
 
-  if (sweep.replies >= sweep.maxReplies) {
+  if (!(await takeSweepReplySlot(sweep))) {
     sweep.stopped = "sweep_cap";
     return "stop";
   }
@@ -389,11 +410,10 @@ async function handleThread(
     },
     matchedKeyword,
     text: written,
-    replies: campaign.publicReplyMessages,
+    replies: stringList(campaign.publicReplyMessages),
   });
 
   const attempts = (log?.attempts ?? 0) + 1;
-  sweep.replies += 1;
   try {
     const replyId = await insertReply(
       accessToken,
@@ -432,20 +452,36 @@ async function handleThread(
   }
 }
 
+/**
+ * Takes one reply from the sweep's cap, shared by all campaigns of the sweep,
+ * which run as separate queue jobs. False once the cap is reached.
+ */
+async function takeSweepReplySlot(sweep: Sweep): Promise<boolean> {
+  const result = await coordinator("yt-sweep").reserve(
+    `replies:${sweep.id}`,
+    1,
+    maxRepliesPerSweep(),
+    SWEEP_COUNTER_TTL_MS
+  );
+  return result.reserved;
+}
+
+async function sweepHasReplySlots(sweepId: string): Promise<boolean> {
+  const used = await coordinator("yt-sweep").count(`replies:${sweepId}`);
+  return used < maxRepliesPerSweep();
+}
+
 async function sweepCampaign(
   campaign: Campaign,
   channel: YouTubeChannel,
   videoId: string,
   accessToken: string,
+  cursorAt: Date | null,
   sweep: Sweep,
   stat: CampaignStat
 ): Promise<void> {
-  const redis = getRedisConnection();
-  const cursorKey = `yt:cursor:${campaign.id}`;
-  const stored = await redis.get(cursorKey);
-  const storedMs = stored ? Date.parse(stored) : NaN;
-  const cursorMs = Number.isFinite(storedMs)
-    ? storedMs
+  const cursorMs = cursorAt
+    ? cursorAt.getTime()
     : campaign.createdAt.getTime() - LOOKBACK_HOURS * HOUR_MS;
 
   // List newest first until a page reaches back to the cursor.
@@ -490,6 +526,9 @@ async function sweepCampaign(
   let held = false;
   try {
     for (const thread of todo) {
+      if (!hasBudgetFor(PER_COMMENT + FINISH_RESERVE)) {
+        throw new ContinueLater(`YouTube campaign ${campaign.id} has more comments`);
+      }
       const outcome = await handleThread(
         campaign,
         channel,
@@ -504,12 +543,11 @@ async function sweepCampaign(
     }
   } finally {
     if (nextCursorMs !== cursorMs) {
-      await redis.set(
-        cursorKey,
-        new Date(nextCursorMs).toISOString(),
-        "EX",
-        STATE_TTL_SECONDS
-      );
+      await prisma.youTubePollState.upsert({
+        where: { automationId: campaign.id },
+        create: { automationId: campaign.id, cursorAt: new Date(nextCursorMs) },
+        update: { cursorAt: new Date(nextCursorMs) },
+      });
     }
   }
 }
@@ -522,7 +560,7 @@ async function recordSweep(campaign: Campaign, stat: CampaignStat): Promise<void
     stat.warnings.length === 0;
   if (onlyErrors && stat.errors.length === 0) return;
   // An error that repeats every sweep, such as a deleted video or comments
-  // turned off, would otherwise write an event every few minutes.
+  // turned off, would otherwise write an event every hour.
   if (
     onlyErrors &&
     !(await firstInWindow(`yt:sweep-error:${campaign.id}`, ERROR_EVENT_WINDOW_SECONDS))
@@ -543,98 +581,131 @@ async function recordSweep(campaign: Campaign, stat: CampaignStat): Promise<void
     .catch(() => {});
 }
 
-/** One pass over every active YouTube campaign. Runs in the worker. */
-export async function pollYouTubeCampaigns(
-  now: Date = new Date()
-): Promise<YouTubeSweepSummary> {
+function hasReplySource(campaign: Automation): boolean {
+  return (
+    stringList(campaign.publicReplyMessages).length > 0 || Boolean(campaign.replyContext)
+  );
+}
+
+/**
+ * The active YouTube campaigns that are due for a poll, least recently visited
+ * first. A busy video that ends a sweep at the reply cap stays due, and
+ * without this order it would come first in every sweep and keep older
+ * campaigns from being polled. The sort is stable, so campaigns never visited
+ * keep the newest-first order.
+ */
+export async function dueYouTubeCampaigns(now: Date = new Date()): Promise<string[]> {
   const campaigns = await prisma.automation.findMany({
     where: { platform: "YOUTUBE", isActive: true, postId: { not: null } },
-    include: { youtubeChannel: true },
+    include: { youtubeChannel: true, youtubePollState: true },
     orderBy: { createdAt: "desc" },
   });
 
-  const redis = getRedisConnection();
-  const sweep: Sweep = {
-    now,
-    replies: 0,
-    maxReplies: maxRepliesPerSweep(),
-    stopped: null,
-  };
-  const summary: YouTubeSweepSummary = {
-    campaigns: campaigns.length,
-    polled: 0,
-    replied: 0,
-    failed: 0,
-    stopped: null,
-  };
-
-  const due: { campaign: Campaign; lastVisit: number }[] = [];
+  const due: { id: string; lastVisit: number }[] = [];
   for (const campaign of campaigns) {
     const channel = campaign.youtubeChannel;
-    if (!channel || !campaign.postId || channel.tokenError) continue;
-    if (campaign.publicReplyMessages.length === 0 && !campaign.replyContext) continue;
-    const lastPoll = await redis.get(`yt:lastpoll:${campaign.id}`);
+    if (!channel || channel.tokenError || !hasReplySource(campaign)) continue;
+    const state = campaign.youtubePollState;
     const ageMs = now.getTime() - campaign.createdAt.getTime();
-    if (!isDue(lastPoll ? Number(lastPoll) : null, ageMs, now.getTime())) continue;
-    const lastVisit = Number(await redis.get(`yt:lastvisit:${campaign.id}`)) || 0;
-    due.push({ campaign, lastVisit });
+    const lastPoll = state?.lastPollAt?.getTime() ?? null;
+    if (!isDue(lastPoll, ageMs, now.getTime())) continue;
+    due.push({ id: campaign.id, lastVisit: state?.lastVisitAt?.getTime() ?? 0 });
   }
-  // Least recently visited first. A busy video that ends a sweep at the reply
-  // cap stays due, and without this order it would come first in every sweep
-  // and keep older campaigns from being polled. The sort is stable, so
-  // campaigns never visited keep the newest-first order.
   due.sort((a, b) => a.lastVisit - b.lastVisit);
+  return due.map((entry) => entry.id);
+}
 
-  // Channels whose token could not be refreshed in this sweep.
-  const unavailable = new Set<string>();
+/**
+ * Polls one campaign as part of sweep `sweepId`. `now` is the sweep's start,
+ * shared by all its campaigns, so campaigns visited in one sweep tie on
+ * lastVisitAt as they did when one process ran the whole sweep.
+ * Throws ContinueLater when the
+ * invocation's subrequest budget runs low; the cursor is saved first, and the
+ * job runner sends the same job again so the campaign carries on.
+ */
+export async function sweepYouTubeCampaign(
+  automationId: string,
+  sweepId: string,
+  now: Date = new Date()
+): Promise<CampaignSweepResult> {
+  const result: CampaignSweepResult = { polled: false, replied: 0, failed: 0, stopped: null };
+  const campaign = await prisma.automation.findUnique({
+    where: { id: automationId },
+    include: { youtubeChannel: true, youtubePollState: true },
+  });
+  if (
+    !campaign ||
+    campaign.platform !== "YOUTUBE" ||
+    !campaign.isActive ||
+    !campaign.postId ||
+    !hasReplySource(campaign)
+  ) {
+    return result;
+  }
+  const channel = campaign.youtubeChannel;
+  if (!channel || channel.tokenError) return result;
 
-  for (const { campaign } of due) {
-    if (sweep.stopped) break;
-    const channel = campaign.youtubeChannel;
-    const videoId = campaign.postId;
-    if (!channel || !videoId || unavailable.has(channel.id)) continue;
-
-    const accessToken = await getAccessToken(channel);
-    if (!accessToken) {
-      unavailable.add(channel.id);
-      continue;
-    }
-    await redis.set(
-      `yt:lastvisit:${campaign.id}`,
-      String(now.getTime()),
-      "EX",
-      STATE_TTL_SECONDS
-    );
-    const lastPollKey = `yt:lastpoll:${campaign.id}`;
-
-    const stat: CampaignStat = {
-      campaign: campaign.name,
-      examined: 0,
-      matched: 0,
-      replied: 0,
-      skipped: 0,
-      failed: 0,
-      recovered: 0,
-      warnings: [],
-      errors: [],
-    };
-    try {
-      await sweepCampaign(campaign, channel, videoId, accessToken, sweep, stat);
-    } catch (error) {
-      forgetTokenOnAuthError(channel, error);
-      stat.errors.push(error instanceof Error ? error.message : "Unknown error");
-    }
-    summary.polled += 1;
-    summary.replied += stat.replied;
-    summary.failed += stat.failed;
-
-    // A campaign the sweep stopped in stays due, so the next sweep returns to it.
-    if (!sweep.stopped) {
-      await redis.set(lastPollKey, String(now.getTime()), "EX", STATE_TTL_SECONDS);
-    }
-    await recordSweep(campaign, stat);
+  // Once the sweep's reply cap is spent, campaigns not yet visited wait for
+  // the next sweep untouched, as the single-process sweep did by stopping.
+  // Visiting them would spend quota on listing and mark them visited, which
+  // would put a busy video ahead of them again next time.
+  if (!(await sweepHasReplySlots(sweepId))) {
+    result.stopped = "sweep_cap";
+    return result;
   }
 
-  summary.stopped = sweep.stopped;
-  return summary;
+  const accessToken = await getAccessToken(channel);
+  if (!accessToken) return result;
+
+  await prisma.youTubePollState.upsert({
+    where: { automationId: campaign.id },
+    create: { automationId: campaign.id, lastVisitAt: now },
+    update: { lastVisitAt: now },
+  });
+
+  const sweep: Sweep = { now, id: sweepId, stopped: null };
+  const stat: CampaignStat = {
+    campaign: campaign.name,
+    examined: 0,
+    matched: 0,
+    replied: 0,
+    skipped: 0,
+    failed: 0,
+    recovered: 0,
+    warnings: [],
+    errors: [],
+  };
+  try {
+    await sweepCampaign(
+      campaign,
+      channel,
+      campaign.postId,
+      accessToken,
+      campaign.youtubePollState?.cursorAt ?? null,
+      sweep,
+      stat
+    );
+  } catch (error) {
+    if (error instanceof ContinueLater) {
+      await recordSweep(campaign, stat);
+      throw error;
+    }
+    forgetTokenOnAuthError(channel, error);
+    stat.errors.push(error instanceof Error ? error.message : "Unknown error");
+  }
+
+  // A campaign the sweep stopped in stays due, so the next sweep returns to it.
+  if (!sweep.stopped) {
+    await prisma.youTubePollState.update({
+      where: { automationId: campaign.id },
+      data: { lastPollAt: now },
+    });
+  }
+  await recordSweep(campaign, stat);
+
+  result.polled = true;
+  result.replied = stat.replied;
+  result.failed = stat.failed;
+  result.stopped = sweep.stopped;
+  return result;
 }

@@ -11,9 +11,10 @@ import { prisma } from "@/lib/db/client";
 export async function canSignIn(email: string | null | undefined): Promise<boolean> {
   const address = email?.trim();
   if (!address) return false;
-  const user = await prisma.user.findFirst({
-    where: { email: { equals: address, mode: "insensitive" } },
-    select: { id: true },
-  });
-  return user !== null;
+  // SQLite compares text case-sensitively, and Prisma's "insensitive" mode is
+  // Postgres-only, so the comparison is written with NOCASE here.
+  const rows = await prisma.$queryRaw<{ id: string }[]>`
+    SELECT "id" FROM "User" WHERE "email" = ${address} COLLATE NOCASE LIMIT 1
+  `;
+  return rows.length > 0;
 }

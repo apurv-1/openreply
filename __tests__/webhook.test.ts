@@ -12,28 +12,32 @@ import {
   parseReadEvents,
 } from "../lib/meta/webhook";
 import { createHmac } from "crypto";
+import { resetCoordinators } from "./helpers/fake-coordinator";
 
-const { mockOperationalEventCreate, redisCounts } = vi.hoisted(() => ({
-  mockOperationalEventCreate: vi.fn(),
-  redisCounts: new Map<string, number>(),
-}));
+const { mockOperationalEventCreate, mockPrisma, mockEnqueueDmBatch } = vi.hoisted(
+  () => {
+    const mockOperationalEventCreate = vi.fn();
+    return {
+      mockOperationalEventCreate,
+      mockPrisma: {
+        operationalEvent: { create: mockOperationalEventCreate },
+        webhookEvent: { create: vi.fn(), update: vi.fn() },
+        instagramAccount: { findUnique: vi.fn() },
+        dmLog: { findMany: vi.fn() },
+      },
+      mockEnqueueDmBatch: vi.fn(),
+    };
+  }
+);
 
-vi.mock("@/lib/db/client", () => ({
-  prisma: { operationalEvent: { create: mockOperationalEventCreate } },
-}));
+vi.mock("@/lib/db/client", () => ({ prisma: mockPrisma }));
 
-vi.mock("@/lib/queue/client", () => ({
-  getDMQueue: vi.fn(),
-  POSTBACK_JOB_NAME: "process-postback",
-  getRedisConnection: () => ({
-    incr: async (key: string) => {
-      const next = (redisCounts.get(key) ?? 0) + 1;
-      redisCounts.set(key, next);
-      return next;
-    },
-    expire: async () => 1,
-  }),
-}));
+vi.mock("@/lib/queue/client", () => ({ enqueueDmBatch: mockEnqueueDmBatch }));
+
+// The real firstInWindow runs against an in-memory Coordinator.
+vi.mock("@/lib/cloudflare/env", async () =>
+  (await import("./helpers/fake-coordinator")).fakeEnvModule()
+);
 
 vi.mock("@/app/generated/prisma/client", () => ({ Prisma: {} }));
 
@@ -395,7 +399,7 @@ describe("parseReadEvents", () => {
 
 describe("POST /api/webhook with an invalid signature", () => {
   beforeEach(() => {
-    redisCounts.clear();
+    resetCoordinators();
     mockOperationalEventCreate.mockReset();
     mockOperationalEventCreate.mockResolvedValue({});
     // Pin the clock so the 50 requests cannot straddle a window boundary.
@@ -422,5 +426,167 @@ describe("POST /api/webhook with an invalid signature", () => {
     expect(mockOperationalEventCreate.mock.calls[0][0].data.message).toMatch(
       /first in this 10-minute window/
     );
+  });
+});
+
+describe("POST /api/webhook with a valid signature", () => {
+  function signedRequest(body: unknown): NextRequest {
+    const raw = JSON.stringify(body);
+    const signature =
+      "sha256=" + createHmac("sha256", "test_app_secret_12345").update(raw).digest("hex");
+    return new NextRequest("http://web:3000/api/webhook", {
+      method: "POST",
+      headers: { "x-hub-signature-256": signature },
+      body: raw,
+    });
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockPrisma.webhookEvent.create.mockResolvedValue({ id: "wh_1" });
+    mockPrisma.webhookEvent.update.mockResolvedValue({});
+    mockPrisma.instagramAccount.findUnique.mockResolvedValue({ workspaceId: "ws_1" });
+    mockPrisma.dmLog.findMany.mockResolvedValue([
+      { automation: { id: "auto_1" } },
+      // A second opening DM for the same campaign schedules one fallback only.
+      { automation: { id: "auto_1" } },
+    ]);
+    mockEnqueueDmBatch.mockResolvedValue(undefined);
+  });
+
+  const delivery = {
+    object: "instagram",
+    entry: [
+      {
+        id: "ig_1",
+        time: 1234567890,
+        changes: [
+          {
+            field: "comments",
+            value: {
+              id: "c_1",
+              text: "LINK",
+              from: { id: "u_1", username: "one" },
+              media: { id: "m_1" },
+            },
+          },
+          {
+            field: "comments",
+            value: {
+              id: "c_2",
+              parent_id: "c_1",
+              text: "LINK too",
+              from: { id: "u_2", username: "two" },
+              media: { id: "m_1" },
+            },
+          },
+        ],
+        messaging: [
+          {
+            sender: { id: "u_3" },
+            recipient: { id: "ig_1" },
+            postback: { payload: "reveal:auto_1", mid: "mid:abc:def" },
+          },
+          {
+            sender: { id: "u_4" },
+            recipient: { id: "ig_1" },
+            read: { watermark: 1770000000000 },
+          },
+        ],
+      },
+    ],
+  };
+
+  it("sends every job of the delivery in one batch with the dedup ids", async () => {
+    const response = await POST(signedRequest(delivery));
+    expect(response.status).toBe(200);
+
+    expect(mockEnqueueDmBatch).toHaveBeenCalledTimes(1);
+    expect(mockEnqueueDmBatch.mock.calls[0][0]).toEqual([
+      {
+        job: {
+          name: "process-comment",
+          data: {
+            instagramAccountId: "ig_1",
+            commentId: "c_1",
+            commentText: "LINK",
+            commenterId: "u_1",
+            commenterName: "one",
+            mediaId: "m_1",
+            source: "WEBHOOK",
+          },
+        },
+        options: { id: "comment_ig_1_c_1" },
+      },
+      {
+        job: {
+          name: "process-comment",
+          data: expect.objectContaining({ commentId: "c_2", parentId: "c_1" }),
+        },
+        options: { id: "comment_ig_1_c_2" },
+      },
+      {
+        job: {
+          name: "process-postback",
+          data: {
+            instagramAccountId: "ig_1",
+            userId: "u_3",
+            payload: "reveal:auto_1",
+            mid: "mid:abc:def",
+          },
+        },
+        // Colons in the mid become underscores, as under BullMQ.
+        options: { id: "postback_ig_1_u_3_mid_abc_def" },
+      },
+      {
+        job: {
+          name: "process-postback",
+          data: {
+            instagramAccountId: "ig_1",
+            userId: "u_4",
+            payload: "reveal:auto_1",
+            fallback: true,
+          },
+        },
+        options: { id: "read_fallback_ig_1_u_4_auto_1", delayMs: 300_000 },
+      },
+    ]);
+  });
+
+  it("marks the event PROCESSED with the account's workspace after enqueueing", async () => {
+    await POST(signedRequest(delivery));
+
+    // The workspace is looked up once per delivery, not once per comment.
+    expect(mockPrisma.instagramAccount.findUnique).toHaveBeenCalledTimes(1);
+    expect(mockPrisma.webhookEvent.update).toHaveBeenCalledTimes(1);
+    expect(mockPrisma.webhookEvent.update).toHaveBeenCalledWith({
+      where: { id: "wh_1" },
+      data: { status: "PROCESSED", processedAt: expect.any(Date), workspaceId: "ws_1" },
+    });
+    expect(mockEnqueueDmBatch.mock.invocationCallOrder[0]).toBeLessThan(
+      mockPrisma.webhookEvent.update.mock.invocationCallOrder[0]
+    );
+  });
+
+  it("leaves the workspace unset for an unknown account", async () => {
+    mockPrisma.instagramAccount.findUnique.mockResolvedValue(null);
+    await POST(signedRequest(delivery));
+    const { data } = mockPrisma.webhookEvent.update.mock.calls[0][0];
+    expect(data.status).toBe("PROCESSED");
+    expect(data).not.toHaveProperty("workspaceId");
+  });
+
+  it("marks the event FAILED and answers 500 when the batch cannot be sent", async () => {
+    mockEnqueueDmBatch.mockRejectedValue(new Error("queue unavailable"));
+    const response = await POST(signedRequest(delivery));
+    expect(response.status).toBe(500);
+    expect(mockPrisma.webhookEvent.update).toHaveBeenCalledWith({
+      where: { id: "wh_1" },
+      data: {
+        status: "FAILED",
+        errorMessage: "queue unavailable",
+        processedAt: expect.any(Date),
+      },
+    });
   });
 });

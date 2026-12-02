@@ -1,0 +1,72 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // openreply on Cloudflare: the Next.js app (OpenNext), the DM and job queues,
+  // the cron tick and the Coordinator Durable Object, in one Worker.
+  // cloudflare/worker.ts is the entry point; docs/cloudflare.md explains it.
+  "name": "openreply",
+  "account_id": "1ee3e9eee4525e41e53977a362dd4757",
+  "main": "cloudflare/worker.ts",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "assets": {
+    "directory": ".open-next/assets",
+    "binding": "ASSETS"
+  },
+  // Only the custom domain below serves traffic. No workers.dev or preview
+  // URLs, so there is no second public hostname to protect.
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    // Non-prod hostname until the cutover. The Mac stack keeps
+    // openreply.clipkit.cloud until then; docs/cloudflare-cutover.md moves it.
+    { "pattern": "openreply-next.clipkit.cloud", "custom_domain": true }
+  ],
+  "observability": { "enabled": true },
+  "vars": {
+    // Outbound Instagram and YouTube writes stay off unless this is "true".
+    // See lib/cloudflare/outbound.ts. Flipped only at the cutover.
+    "OUTBOUND_ENABLED": "false",
+    "NEXTAUTH_URL": "https://openreply-next.clipkit.cloud"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "openreply",
+      "database_id": "3bf7e937-fe6b-4b02-9aa4-7ad4dc32fafc",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "COORDINATOR", "class_name": "Coordinator" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Coordinator"] }],
+  "queues": {
+    "producers": [
+      { "binding": "DM_QUEUE", "queue": "openreply-dm" },
+      { "binding": "JOBS_QUEUE", "queue": "openreply-jobs" }
+    ],
+    "consumers": [
+      {
+        // One message per invocation: each invocation has its own budget of
+        // 50 subrequests on the free plan, so messages must not share one.
+        "queue": "openreply-dm",
+        "max_batch_size": 1,
+        "max_batch_timeout": 0,
+        "max_concurrency": 3,
+        "max_retries": 10,
+        "dead_letter_queue": "openreply-dead"
+      },
+      {
+        "queue": "openreply-jobs",
+        "max_batch_size": 1,
+        "max_batch_timeout": 0,
+        "max_concurrency": 1,
+        "max_retries": 10,
+        "dead_letter_queue": "openreply-dead"
+      }
+    ]
+  },
+  // One tick every 15 minutes; cloudflare/schedule.ts decides which jobs are
+  // due at each tick. The free plan allows five triggers per account.
+  "triggers": { "crons": ["*/15 * * * *"] }
+}

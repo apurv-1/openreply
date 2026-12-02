@@ -1,19 +1,22 @@
 /**
- * Guards for routes that only machines on this host may call: the cron routes
- * and the internal /api/v1 API.
+ * Guard for the internal /api/v1 API, which only the reel publisher calls.
  *
  * Two checks apply, in this order:
- * 1. Requests that came through the Cloudflare tunnel are refused with a 404,
- *    so the public hostname never exposes these routes, whatever the bearer.
- * 2. The bearer token must match a configured secret of at least 32
- *    characters. A missing or short secret refuses every request, instead of
+ * 1. The request must come from inside this Worker (lib/cloudflare/internal.ts).
+ *    On Cloudflare that means the publisher's service binding, through the
+ *    InternalApi entrypoint in cloudflare/worker.ts. A request from the
+ *    internet is refused with a 404 before Next.js sees it, and refused again
+ *    here, so the public hostname never exposes these routes.
+ * 2. The bearer token must match OPENREPLY_API_KEY, which must have at least
+ *    32 characters. A missing or short key refuses every request, instead of
  *    accepting "Bearer undefined".
  */
 
 import { createHash, timingSafeEqual } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
+import { isInternalCall } from "@/lib/cloudflare/internal";
 
-// Both secrets are generated with `openssl rand -hex 32`; a short value is refused.
+// Generated with `openssl rand -hex 32`; a short value is refused.
 const MIN_SECRET_LENGTH = 32;
 
 function sha256(value: string): Buffer {
@@ -29,52 +32,11 @@ export function bearerMatches(header: string | null, secret: string): boolean {
   return timingSafeEqual(sha256(header), sha256(`Bearer ${secret}`));
 }
 
-/**
- * Cloudflare's edge adds cf-ray and cf-connecting-ip to every request it
- * forwards through the tunnel. A request without them reached the app directly,
- * from this host or the internal Docker network.
- */
-export function cameThroughTunnel(request: NextRequest): boolean {
-  return (
-    request.headers.has("cf-connecting-ip") || request.headers.has("cf-ray")
-  );
-}
-
-function notFound(): NextResponse {
-  return NextResponse.json({ error: "Not found" }, { status: 404 });
-}
-
-function unauthorized(): NextResponse {
-  return NextResponse.json(
-    { success: false, error: "Unauthorized" },
-    { status: 401 }
-  );
-}
-
-/** Returns a response to send when the cron request is refused, or null when it may proceed. */
-export function authorizeCron(request: NextRequest): NextResponse | null {
-  if (cameThroughTunnel(request)) return notFound();
-
-  const secret = process.env.CRON_SECRET;
-  if (!secret || secret.length < MIN_SECRET_LENGTH) {
-    return NextResponse.json(
-      {
-        success: false,
-        error: `CRON_SECRET is not configured (it needs at least ${MIN_SECRET_LENGTH} characters)`,
-      },
-      { status: 503 }
-    );
-  }
-
-  if (!bearerMatches(request.headers.get("authorization"), secret)) {
-    return unauthorized();
-  }
-  return null;
-}
-
 /** Returns a response to send when the /api/v1 request is refused, or null when it may proceed. */
 export function authorizeInternalApi(request: NextRequest): NextResponse | null {
-  if (cameThroughTunnel(request)) return notFound();
+  if (!isInternalCall(request)) {
+    return NextResponse.json({ error: "Not found" }, { status: 404 });
+  }
 
   const key = process.env.OPENREPLY_API_KEY;
   if (!key || key.length < MIN_SECRET_LENGTH) {
@@ -88,7 +50,10 @@ export function authorizeInternalApi(request: NextRequest): NextResponse | null 
   }
 
   if (!bearerMatches(request.headers.get("authorization"), key)) {
-    return unauthorized();
+    return NextResponse.json(
+      { success: false, error: "Unauthorized" },
+      { status: 401 }
+    );
   }
   return null;
 }

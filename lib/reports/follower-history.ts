@@ -121,22 +121,21 @@ export async function backfillFollowerHistory(
   const writable = totals.filter((t) => !observed.has(toIsoDay(t.date)));
   if (!writable.length) return 0;
 
-  await prisma.$transaction(
-    writable.map((t) =>
-      prisma.followerSnapshot.upsert({
-        where: {
-          instagramAccountId_date: { instagramAccountId, date: t.date },
-        },
-        create: {
-          instagramAccountId,
-          date: t.date,
-          followersCount: t.followers,
-          backfilled: true,
-        },
-        update: { followersCount: t.followers, backfilled: true },
-      })
-    )
-  );
+  // Two statements instead of one upsert per day, so a 30-day backfill stays
+  // inside a Worker invocation's subrequest budget. Only backfilled rows are
+  // replaced; observed rows were filtered out above.
+  const dates = writable.map((t) => t.date);
+  await prisma.followerSnapshot.deleteMany({
+    where: { instagramAccountId, date: { in: dates }, backfilled: true },
+  });
+  await prisma.followerSnapshot.createMany({
+    data: writable.map((t) => ({
+      instagramAccountId,
+      date: t.date,
+      followersCount: t.followers,
+      backfilled: true,
+    })),
+  });
 
   return writable.length;
 }

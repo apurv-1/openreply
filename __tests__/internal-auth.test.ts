@@ -1,38 +1,50 @@
 /**
- * Internal route guards: the cron routes and /api/v1.
+ * Internal route guards: /api/v1 and the internal-call marker.
  */
 
-import { describe, it, expect, vi, afterEach } from "vitest";
+import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { NextRequest } from "next/server";
+import { authorizeInternalApi, bearerMatches } from "../lib/internal-auth";
 import {
-  authorizeCron,
-  authorizeInternalApi,
-  bearerMatches,
-  cameThroughTunnel,
-} from "../lib/internal-auth";
+  INTERNAL_HEADER,
+  INTERNAL_TOKEN_SYMBOL,
+  isInternalPath,
+} from "../lib/cloudflare/internal";
 
-const CRON_SECRET = "cron-secret-for-tests-0123456789abcdef";
+const SECRET = "cron-secret-for-tests-0123456789abcdef";
 const API_KEY = "k".repeat(32);
+const WORKER_TOKEN = "t".repeat(40);
+
+const globals = globalThis as Record<symbol, unknown>;
 
 function request(headers: Record<string, string> = {}): NextRequest {
-  return new NextRequest("http://web:3000/api/cron/refresh-tokens", {
+  return new NextRequest("http://openreply.internal/api/v1/campaigns", {
     headers,
   });
 }
 
+function internal(headers: Record<string, string> = {}): NextRequest {
+  return request({ [INTERNAL_HEADER]: WORKER_TOKEN, ...headers });
+}
+
+beforeEach(() => {
+  globals[INTERNAL_TOKEN_SYMBOL] = WORKER_TOKEN;
+});
+
 afterEach(() => {
   vi.unstubAllEnvs();
+  delete globals[INTERNAL_TOKEN_SYMBOL];
 });
 
 describe("bearerMatches", () => {
   it("accepts the exact bearer", () => {
-    expect(bearerMatches(`Bearer ${CRON_SECRET}`, CRON_SECRET)).toBe(true);
+    expect(bearerMatches(`Bearer ${SECRET}`, SECRET)).toBe(true);
   });
 
   it("refuses a wrong, missing or differently sized bearer", () => {
-    expect(bearerMatches("Bearer wrong", CRON_SECRET)).toBe(false);
-    expect(bearerMatches(null, CRON_SECRET)).toBe(false);
-    expect(bearerMatches(`Bearer ${CRON_SECRET}x`, CRON_SECRET)).toBe(false);
+    expect(bearerMatches("Bearer wrong", SECRET)).toBe(false);
+    expect(bearerMatches(null, SECRET)).toBe(false);
+    expect(bearerMatches(`Bearer ${SECRET}x`, SECRET)).toBe(false);
   });
 
   it("refuses everything when the secret is empty", () => {
@@ -40,101 +52,82 @@ describe("bearerMatches", () => {
   });
 });
 
-describe("cameThroughTunnel", () => {
-  it("is true when either Cloudflare header is present", () => {
-    expect(cameThroughTunnel(request({ "cf-ray": "x" }))).toBe(true);
-    expect(cameThroughTunnel(request({ "cf-connecting-ip": "1.2.3.4" }))).toBe(
-      true
-    );
+describe("isInternalPath", () => {
+  it("matches /api/v1 and /api/internal and their subpaths, ignoring case", () => {
+    for (const path of ["/api/v1", "/api/v1/x", "/API/V1/x", "/api/internal/jobs"]) {
+      expect(isInternalPath(path)).toBe(true);
+    }
   });
 
-  it("is false for a direct request", () => {
-    expect(cameThroughTunnel(request())).toBe(false);
-  });
-});
-
-describe("authorizeCron", () => {
-  it("refuses Bearer undefined with 503 when CRON_SECRET is unset", async () => {
-    vi.stubEnv("CRON_SECRET", "");
-    vi.stubEnv("NEXTAUTH_SECRET", "session-secret");
-    const denied = authorizeCron(
-      request({ authorization: "Bearer undefined" })
-    );
-    expect(denied?.status).toBe(503);
-    expect(await denied?.json()).toEqual({
-      success: false,
-      error: "CRON_SECRET is not configured (it needs at least 32 characters)",
-    });
-  });
-
-  it("refuses every request with 503 when CRON_SECRET is too short", () => {
-    vi.stubEnv("CRON_SECRET", "x");
-    expect(authorizeCron(request({ authorization: "Bearer x" }))?.status).toBe(503);
-  });
-
-  it("no longer accepts NEXTAUTH_SECRET as the bearer", () => {
-    vi.stubEnv("CRON_SECRET", CRON_SECRET);
-    vi.stubEnv("NEXTAUTH_SECRET", "session-secret");
-    const denied = authorizeCron(
-      request({ authorization: "Bearer session-secret" })
-    );
-    expect(denied?.status).toBe(401);
-  });
-
-  it("returns 401 for a wrong bearer", () => {
-    vi.stubEnv("CRON_SECRET", CRON_SECRET);
-    expect(authorizeCron(request({ authorization: "Bearer nope" }))?.status).toBe(
-      401
-    );
-  });
-
-  it("allows the right bearer", () => {
-    vi.stubEnv("CRON_SECRET", CRON_SECRET);
-    expect(
-      authorizeCron(request({ authorization: `Bearer ${CRON_SECRET}` }))
-    ).toBeNull();
-  });
-
-  it("returns 404 for tunnel traffic even with the right bearer", () => {
-    vi.stubEnv("CRON_SECRET", CRON_SECRET);
-    for (const header of ["cf-ray", "cf-connecting-ip"]) {
-      const denied = authorizeCron(
-        request({ authorization: `Bearer ${CRON_SECRET}`, [header]: "x" })
-      );
-      expect(denied?.status).toBe(404);
+  it("matches only whole path segments", () => {
+    for (const path of ["/api/v10", "/api/webhook", "/api/v1x", "/"]) {
+      expect(isInternalPath(path)).toBe(false);
     }
   });
 });
 
 describe("authorizeInternalApi", () => {
+  it("returns 404 without the internal header, even with the right bearer", () => {
+    vi.stubEnv("OPENREPLY_API_KEY", API_KEY);
+    expect(
+      authorizeInternalApi(request({ authorization: `Bearer ${API_KEY}` }))?.status
+    ).toBe(404);
+  });
+
+  it("returns 404 for a wrong internal token", () => {
+    vi.stubEnv("OPENREPLY_API_KEY", API_KEY);
+    expect(
+      authorizeInternalApi(
+        request({
+          [INTERNAL_HEADER]: "x".repeat(40),
+          authorization: `Bearer ${API_KEY}`,
+        })
+      )?.status
+    ).toBe(404);
+    expect(
+      authorizeInternalApi(
+        request({ [INTERNAL_HEADER]: "short", authorization: `Bearer ${API_KEY}` })
+      )?.status
+    ).toBe(404);
+  });
+
+  it("returns 404 when the Worker has not set a token", () => {
+    vi.stubEnv("OPENREPLY_API_KEY", API_KEY);
+    delete globals[INTERNAL_TOKEN_SYMBOL];
+    expect(
+      authorizeInternalApi(internal({ authorization: `Bearer ${API_KEY}` }))?.status
+    ).toBe(404);
+  });
+
+  it("returns 404 when the Worker's token is shorter than 32 characters", () => {
+    vi.stubEnv("OPENREPLY_API_KEY", API_KEY);
+    globals[INTERNAL_TOKEN_SYMBOL] = "short-token";
+    expect(
+      authorizeInternalApi(
+        request({ [INTERNAL_HEADER]: "short-token", authorization: `Bearer ${API_KEY}` })
+      )?.status
+    ).toBe(404);
+  });
+
   it("returns 503 when OPENREPLY_API_KEY is unset or shorter than 32 characters", () => {
     vi.stubEnv("OPENREPLY_API_KEY", "");
     expect(
-      authorizeInternalApi(request({ authorization: "Bearer undefined" }))?.status
+      authorizeInternalApi(internal({ authorization: "Bearer undefined" }))?.status
     ).toBe(503);
 
     vi.stubEnv("OPENREPLY_API_KEY", "short-key");
     expect(
-      authorizeInternalApi(request({ authorization: "Bearer short-key" }))?.status
+      authorizeInternalApi(internal({ authorization: "Bearer short-key" }))?.status
     ).toBe(503);
   });
 
   it("returns 401 for a wrong bearer and allows the right one", () => {
     vi.stubEnv("OPENREPLY_API_KEY", API_KEY);
     expect(
-      authorizeInternalApi(request({ authorization: "Bearer nope" }))?.status
+      authorizeInternalApi(internal({ authorization: "Bearer nope" }))?.status
     ).toBe(401);
     expect(
-      authorizeInternalApi(request({ authorization: `Bearer ${API_KEY}` }))
+      authorizeInternalApi(internal({ authorization: `Bearer ${API_KEY}` }))
     ).toBeNull();
-  });
-
-  it("returns 404 for tunnel traffic even with the right bearer", () => {
-    vi.stubEnv("OPENREPLY_API_KEY", API_KEY);
-    expect(
-      authorizeInternalApi(
-        request({ authorization: `Bearer ${API_KEY}`, "cf-ray": "x" })
-      )?.status
-    ).toBe(404);
   });
 });

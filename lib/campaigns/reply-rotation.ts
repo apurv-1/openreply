@@ -10,7 +10,7 @@
  */
 
 import { prisma } from "@/lib/db/client";
-import { lockForTransaction } from "@/lib/db/advisory-lock";
+import { withLock } from "@/lib/cloudflare/coordinator";
 
 /** Picks the least-used reply. Pure, so tests can inject `random`. */
 export function chooseLeastUsed(
@@ -46,9 +46,9 @@ export function chooseLeastUsed(
  * Chooses the public reply text for one Instagram comment and records it on
  * the comment's DmLog row before anything is sent. The row must already exist.
  *
- * A per-campaign advisory lock makes count, choose and record one step. The
- * worker runs several jobs at once, so without it two comments could read the
- * same counts and post the same text. A reserved text counts as used even if
+ * A per-campaign lock (lib/cloudflare/coordinator.ts) makes count, choose and
+ * record one step. The DM queue runs several jobs at once, so without it two
+ * comments could read the same counts and post the same text. A reserved text counts as used even if
  * the send later fails, because the retry posts that same text.
  */
 export async function reserveInstagramPublicReply(args: {
@@ -58,18 +58,17 @@ export async function reserveInstagramPublicReply(args: {
 }): Promise<string> {
   const { automationId, commentId, replies } = args;
 
-  return prisma.$transaction(async (tx) => {
-    await lockForTransaction(tx, `reply:${automationId}`);
+  return withLock(`reply:${automationId}`, "choose", async () => {
 
     const where = { automationId_commentId: { automationId, commentId } };
-    const row = await tx.dmLog.findUnique({
+    const row = await prisma.dmLog.findUnique({
       where,
       select: { publicReplyText: true },
     });
     // A retry whose earlier run already reserved a text posts that text again.
     if (row?.publicReplyText) return row.publicReplyText;
 
-    const counts = await tx.dmLog.groupBy({
+    const counts = await prisma.dmLog.groupBy({
       by: ["publicReplyText"],
       where: { automationId, publicReplyText: { not: null } },
       _count: { _all: true },
@@ -82,7 +81,7 @@ export async function reserveInstagramPublicReply(args: {
     }
 
     const chosen = chooseLeastUsed(replies, usage);
-    await tx.dmLog.update({ where, data: { publicReplyText: chosen } });
+    await prisma.dmLog.update({ where, data: { publicReplyText: chosen } });
     return chosen;
   });
 }
@@ -111,19 +110,18 @@ export async function reserveYouTubeReply(args: {
 }): Promise<{ logId: string; replyText: string }> {
   const { automationId, comment, matchedKeyword, replies, text } = args;
 
-  return prisma.$transaction(async (tx) => {
-    await lockForTransaction(tx, `reply:${automationId}`);
+  return withLock(`reply:${automationId}`, "choose", async () => {
 
     const where = {
       automationId_commentId: { automationId, commentId: comment.commentId },
     };
-    const existing = await tx.youTubeReplyLog.findUnique({
+    const existing = await prisma.youTubeReplyLog.findUnique({
       where,
       select: { id: true, replyText: true, status: true },
     });
     if (existing) {
       if (existing.status !== "PENDING") {
-        await tx.youTubeReplyLog.update({
+        await prisma.youTubeReplyLog.update({
           where: { id: existing.id },
           data: { status: "PENDING" },
         });
@@ -133,7 +131,7 @@ export async function reserveYouTubeReply(args: {
 
     let replyText = text;
     if (replyText === undefined) {
-      const counts = await tx.youTubeReplyLog.groupBy({
+      const counts = await prisma.youTubeReplyLog.groupBy({
         by: ["replyText"],
         where: { automationId, status: { in: ["PENDING", "SENT"] } },
         _count: { _all: true },
@@ -142,7 +140,7 @@ export async function reserveYouTubeReply(args: {
       for (const entry of counts) usage.set(entry.replyText, entry._count._all);
       replyText = chooseLeastUsed(replies, usage);
     }
-    const created = await tx.youTubeReplyLog.create({
+    const created = await prisma.youTubeReplyLog.create({
       data: {
         automationId,
         commentId: comment.commentId,

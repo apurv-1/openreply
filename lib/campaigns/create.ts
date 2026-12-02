@@ -10,11 +10,10 @@
 import type { z } from "zod";
 import type {
   Automation,
-  Prisma,
   PrismaClient,
   TrackedLink,
 } from "@/app/generated/prisma/client";
-import { lockForTransaction } from "@/lib/db/advisory-lock";
+import { withLock } from "@/lib/cloudflare/coordinator";
 import { prisma } from "@/lib/db/client";
 import { generateReportShareSlug } from "@/lib/reports/share";
 import { generateTrackedLinkSlug } from "@/lib/tracking/server";
@@ -25,7 +24,7 @@ import type {
   createAutomationSchema,
 } from "./schema";
 
-type Db = PrismaClient | Prisma.TransactionClient;
+type Db = PrismaClient;
 
 export type CreateAutomationInput = z.output<typeof createAutomationSchema>;
 
@@ -227,8 +226,9 @@ export function v1ToInstagramInput(
 
 /**
  * Returns the campaign on this account and post, creating it first if there is
- * none. Calls for the same account and post are serialised by an advisory lock,
- * so a retried request never creates a second campaign.
+ * none. Calls for the same account and post are serialised by a lock in the
+ * Coordinator (lib/cloudflare/coordinator.ts), so a retried request never
+ * creates a second campaign.
  *
  * There is deliberately no unique index on (account, post): the dashboard's
  * "Duplicate" action creates a paused copy on the same post on purpose. When
@@ -247,23 +247,20 @@ export async function createOrGetPostCampaign(args: {
 }): Promise<{ automation: Automation; created: boolean; warnings: string[] }> {
   const { workspaceId, accountDbId, body } = args;
 
-  return prisma.$transaction(async (tx) => {
-    await lockForTransaction(
-      tx,
-      `campaign:${body.platform}:${accountDbId}:${body.postId}`
-    );
+  const lock = `campaign:${body.platform}:${accountDbId}:${body.postId}`;
+  return withLock(lock, "create", async () => {
 
     if (body.platform === "youtube") {
-      const existing = await tx.automation.findFirst({
+      const existing = await prisma.automation.findFirst({
         where: { youtubeChannelId: accountDbId, postId: body.postId },
         orderBy: { createdAt: "asc" },
       });
       // YouTube has no any-post or next-reel campaigns, so nothing can overlap.
       if (existing) {
-        const automation = await syncReplyContext(tx, existing, body.replyContext);
+        const automation = await syncReplyContext(prisma, existing, body.replyContext);
         return { automation, created: false, warnings: [] };
       }
-      const automation = await createYouTubeCampaign(tx, {
+      const automation = await createYouTubeCampaign(prisma, {
         workspaceId,
         youtubeChannelId: accountDbId,
         input: body,
@@ -271,20 +268,20 @@ export async function createOrGetPostCampaign(args: {
       return { automation, created: true, warnings: [] };
     }
 
-    const existing = await tx.automation.findFirst({
+    const existing = await prisma.automation.findFirst({
       where: { instagramAccountId: accountDbId, postId: body.postId },
       orderBy: { createdAt: "asc" },
     });
 
     const automation = existing
-      ? await syncReplyContext(tx, existing, body.replyContext)
-      : await createInstagramCampaign(tx, {
+      ? await syncReplyContext(prisma, existing, body.replyContext)
+      : await createInstagramCampaign(prisma, {
         workspaceId,
         instagramAccountId: accountDbId,
         input: v1ToInstagramInput(body),
       });
 
-    const warnings = await overlapWarnings(tx, accountDbId, automation.id);
+    const warnings = await overlapWarnings(prisma, accountDbId, automation.id);
     return { automation, created: !existing, warnings };
   });
 }
@@ -294,11 +291,11 @@ export async function createOrGetPostCampaign(args: {
  * post's comments. Warnings never block creation.
  */
 async function overlapWarnings(
-  tx: Prisma.TransactionClient,
+  db: Db,
   instagramAccountId: string,
   automationId: string
 ): Promise<string[]> {
-  const others = await tx.automation.findMany({
+  const others = await db.automation.findMany({
     where: {
       instagramAccountId,
       isActive: true,

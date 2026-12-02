@@ -1,76 +1,73 @@
 /**
- * BullMQ Queue Client
- *
- * Provides the DM processing queue and Redis connection for BullMQ.
+ * Sending jobs to the Cloudflare Queues. See lib/queue/types.ts for the jobs
+ * and lib/queue/runner.ts for how they are consumed.
  */
 
-import { Queue } from "bullmq";
-import Redis from "ioredis";
+import { cloudflareEnv } from "@/lib/cloudflare/env";
+import type { DmQueueJob, QueueEnvelope, ScheduledJob } from "./types";
 
-let connection: Redis | null = null;
-
-export function getRedisConnection(): Redis {
-  if (!connection) {
-    connection = new Redis(process.env.REDIS_URL!, {
-      maxRetriesPerRequest: null, // Required by BullMQ
-    });
-  }
-  return connection;
-}
-
-// ─── DM Queue ───────────────────────────────────────────────────────────────────
-
-export type CommentSource = "WEBHOOK" | "POLLING";
-
-export interface ProcessCommentJob {
-  instagramAccountId: string;
-  commentId: string;
-  commentText: string;
-  commenterId: string;
-  commenterName?: string;
-  mediaId: string;
-  /** Set when the comment is a reply inside another comment's thread. */
-  parentId?: string;
-  requeueAttempt?: number;
-  // Which path enqueued this comment. Recorded in the shared ProcessedComment
-  // dedup store, which tells webhook- from polling-caught comments.
-  source?: CommentSource;
-}
-
-// Delivered when a user taps an opening DM's button — carries the reveal target.
-export interface ProcessPostbackJob {
-  instagramAccountId: string;
-  userId: string;
-  payload: string;
-  mid?: string;
-  fallback?: boolean;
-}
-
-export type DmQueueJob = ProcessCommentJob | ProcessPostbackJob;
+export type {
+  CommentSource,
+  DmQueueJob,
+  ProcessCommentJob,
+  ProcessPostbackJob,
+  ScheduledJob,
+} from "./types";
 
 export const POSTBACK_JOB_NAME = "process-postback";
 
-let dmQueue: Queue<DmQueueJob> | null = null;
+// Cloudflare caps a message's delay at 24 hours.
+const MAX_DELAY_SECONDS = 24 * 60 * 60;
 
-export function getDMQueue(): Queue<DmQueueJob> {
-  if (!dmQueue) {
-    dmQueue = new Queue<DmQueueJob>("dm-processing", {
-      connection: getRedisConnection(),
-      defaultJobOptions: {
-        removeOnComplete: { count: 1000 }, // Keep last 1000 completed jobs
-        // Clear failed jobs shortly after they exhaust retries. Job ids are
-        // deterministic (comment_<acct>_<id>), so a retained failed job would
-        // block a redelivered webhook from ever retrying that comment. Clearing
-        // them lets a later delivery re-enqueue and try again once a transient
-        // failure (e.g. an Instagram rate-limit window) has passed. Failure
-        // detail is still preserved in DmLog.
-        removeOnFail: { age: 300, count: 2000 },
-        attempts: 3,
-        backoff: {
-          type: "custom",
-        },
-      },
-    });
+function delaySeconds(delayMs = 0): number {
+  return Math.min(MAX_DELAY_SECONDS, Math.max(0, Math.ceil(delayMs / 1000)));
+}
+
+export interface EnqueueOptions {
+  /** Deduplication id, like a BullMQ jobId. */
+  id: string;
+  delayMs?: number;
+  /** Failed tries so far plus one. New jobs start at 1. */
+  attempt?: number;
+}
+
+export async function enqueueDm(job: DmQueueJob, options: EnqueueOptions): Promise<void> {
+  const body: QueueEnvelope<DmQueueJob> = {
+    id: options.id,
+    attempt: options.attempt ?? 1,
+    job,
+  };
+  await cloudflareEnv().DM_QUEUE.send(body, {
+    delaySeconds: delaySeconds(options.delayMs),
+  });
+}
+
+/** Sends several DM jobs in one call, so a webhook costs one subrequest. */
+export async function enqueueDmBatch(
+  items: { job: DmQueueJob; options: EnqueueOptions }[]
+): Promise<void> {
+  if (items.length === 0) return;
+  // sendBatch takes at most 100 messages.
+  for (let start = 0; start < items.length; start += 100) {
+    await cloudflareEnv().DM_QUEUE.sendBatch(
+      items.slice(start, start + 100).map(({ job, options }) => ({
+        body: { id: options.id, attempt: options.attempt ?? 1, job },
+        delaySeconds: delaySeconds(options.delayMs),
+      }))
+    );
   }
-  return dmQueue;
+}
+
+export async function enqueueScheduled(
+  job: ScheduledJob,
+  options: EnqueueOptions
+): Promise<void> {
+  const body: QueueEnvelope<ScheduledJob> = {
+    id: options.id,
+    attempt: options.attempt ?? 1,
+    job,
+  };
+  await cloudflareEnv().JOBS_QUEUE.send(body, {
+    delaySeconds: delaySeconds(options.delayMs),
+  });
 }

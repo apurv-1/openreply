@@ -5,12 +5,16 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { NextRequest } from "next/server";
+import { INTERNAL_HEADER, INTERNAL_TOKEN_SYMBOL } from "../lib/cloudflare/internal";
 
-const { mockPrisma, mockTx, store } = vi.hoisted(() => {
+const { mockPrisma, mockWithLock, store, calls } = vi.hoisted(() => {
   // The campaigns that exist, so a second request sees the first one's row.
   const store: { automations: Record<string, unknown>[] } = { automations: [] };
-  const mockTx = {
-    $queryRaw: vi.fn(async () => [{ "?column?": 1 }]),
+  // Lock and read order, to show each request locks before it looks.
+  const calls: string[] = [];
+  const mockPrisma = {
+    instagramAccount: { findUnique: vi.fn() },
+    youTubeChannel: { findUnique: vi.fn() },
     automation: {
       findFirst: vi.fn(),
       findMany: vi.fn(),
@@ -18,20 +22,29 @@ const { mockPrisma, mockTx, store } = vi.hoisted(() => {
       update: vi.fn(),
     },
   };
-  const mockPrisma = {
-    instagramAccount: { findUnique: vi.fn() },
-    youTubeChannel: { findUnique: vi.fn() },
-    $transaction: vi.fn(async (fn: (tx: typeof mockTx) => unknown) => fn(mockTx)),
-  };
-  return { mockPrisma, mockTx, store };
+  const mockWithLock = vi.fn(
+    async (scope: string, lock: string, fn: () => Promise<unknown>) => {
+      calls.push(`lock ${scope} ${lock}`);
+      try {
+        return await fn();
+      } finally {
+        calls.push("unlock");
+      }
+    }
+  );
+  return { mockPrisma, mockWithLock, store, calls };
 });
 
 vi.mock("@/lib/db/client", () => ({ prisma: mockPrisma }));
+vi.mock("@/lib/cloudflare/coordinator", () => ({ withLock: mockWithLock }));
 
 import { GET as getAccount } from "../app/api/v1/accounts/route";
 import { POST as postCampaign } from "../app/api/v1/campaigns/route";
 
 const API_KEY = "k".repeat(40);
+// The token the Worker adds to calls that arrive over the service binding.
+const WORKER_TOKEN = "w".repeat(40);
+const globals = globalThis as Record<symbol, unknown>;
 
 const account = {
   id: "igacc_row_1",
@@ -82,31 +95,46 @@ function validInstagramBody(overrides: Record<string, unknown> = {}) {
   };
 }
 
+/**
+ * Requests come through the Worker unless a test says otherwise: passing the
+ * internal header as null leaves it off, like a request from the internet.
+ */
+function internalHeaders(
+  headers: Record<string, string | null>
+): Record<string, string> {
+  const all: Record<string, string | null> = { [INTERNAL_HEADER]: WORKER_TOKEN, ...headers };
+  return Object.fromEntries(
+    Object.entries(all).filter((entry): entry is [string, string] => entry[1] !== null)
+  );
+}
+
 function campaignRequest(
   body: unknown,
-  headers: Record<string, string> = { authorization: `Bearer ${API_KEY}` }
+  headers: Record<string, string | null> = { authorization: `Bearer ${API_KEY}` }
 ): NextRequest {
   return new NextRequest("http://openreply-web:3000/api/v1/campaigns", {
     method: "POST",
-    headers: { "content-type": "application/json", ...headers },
+    headers: { "content-type": "application/json", ...internalHeaders(headers) },
     body: typeof body === "string" ? body : JSON.stringify(body),
   });
 }
 
 function accountRequest(
   query: string,
-  headers: Record<string, string> = { authorization: `Bearer ${API_KEY}` }
+  headers: Record<string, string | null> = { authorization: `Bearer ${API_KEY}` }
 ): NextRequest {
   return new NextRequest(
     `http://openreply-web:3000/api/v1/accounts?${query}`,
-    { headers }
+    { headers: internalHeaders(headers) }
   );
 }
 
 beforeEach(() => {
   vi.clearAllMocks();
   vi.stubEnv("OPENREPLY_API_KEY", API_KEY);
+  globals[INTERNAL_TOKEN_SYMBOL] = WORKER_TOKEN;
   store.automations = [];
+  calls.length = 0;
 
   mockPrisma.instagramAccount.findUnique.mockImplementation(
     async ({ where }: { where: { instagramId: string } }) =>
@@ -116,30 +144,32 @@ beforeEach(() => {
     async ({ where }: { where: { channelId: string } }) =>
       where.channelId === channel.channelId ? { ...channel } : null
   );
-  mockTx.automation.findFirst.mockImplementation(
+  mockPrisma.automation.findFirst.mockImplementation(
     async ({
       where,
     }: {
       where: { instagramAccountId?: string; youtubeChannelId?: string; postId: string };
-    }) =>
-      store.automations.find(
+    }) => {
+      calls.push("read");
+      return store.automations.find(
         (a) =>
           (where.instagramAccountId === undefined ||
             a.instagramAccountId === where.instagramAccountId) &&
           (where.youtubeChannelId === undefined ||
             a.youtubeChannelId === where.youtubeChannelId) &&
           a.postId === where.postId
-      ) ?? null
+      ) ?? null;
+    }
   );
-  mockTx.automation.create.mockImplementation(
+  mockPrisma.automation.create.mockImplementation(
     async ({ data }: { data: Record<string, unknown> }) => {
       const row = { id: `auto_${store.automations.length + 1}`, ...data, trackedLinks: [] };
       store.automations.push(row);
       return row;
     }
   );
-  mockTx.automation.findMany.mockResolvedValue([]);
-  mockTx.automation.update.mockImplementation(
+  mockPrisma.automation.findMany.mockResolvedValue([]);
+  mockPrisma.automation.update.mockImplementation(
     async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
       const row = store.automations.find((a) => a.id === where.id)!;
       Object.assign(row, data);
@@ -150,6 +180,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.unstubAllEnvs();
+  delete globals[INTERNAL_TOKEN_SYMBOL];
 });
 
 describe("auth", () => {
@@ -165,20 +196,20 @@ describe("auth", () => {
     expect((await getAccount(accountRequest("platform=instagram&externalId=1", {}))).status).toBe(401);
   });
 
-  it("refuses tunnel traffic with 404 even with the right bearer", async () => {
-    const headers = { authorization: `Bearer ${API_KEY}`, "cf-ray": "abc" };
-    expect((await postCampaign(campaignRequest(validInstagramBody(), headers))).status).toBe(404);
+  it("refuses a request from outside the Worker with 404 even with the right bearer", async () => {
+    const outside = { authorization: `Bearer ${API_KEY}`, [INTERNAL_HEADER]: null };
+    expect((await postCampaign(campaignRequest(validInstagramBody(), outside))).status).toBe(404);
     expect(
       (
         await getAccount(
           accountRequest("platform=instagram&externalId=1", {
             authorization: `Bearer ${API_KEY}`,
-            "cf-connecting-ip": "203.0.113.1",
+            [INTERNAL_HEADER]: "x".repeat(40),
           })
         )
       ).status
     ).toBe(404);
-    expect(mockTx.automation.create).not.toHaveBeenCalled();
+    expect(mockPrisma.automation.create).not.toHaveBeenCalled();
   });
 
   it("refuses every request with 503 when the key is unset or short", async () => {
@@ -366,7 +397,7 @@ describe("POST /api/v1/campaigns", () => {
     });
     res = await postCampaign(campaignRequest(validInstagramBody()));
     expect(res.status).toBe(404);
-    expect(mockTx.automation.create).not.toHaveBeenCalled();
+    expect(mockPrisma.automation.create).not.toHaveBeenCalled();
   });
 
   it("creates once, then returns the same campaign with 200", async () => {
@@ -380,14 +411,10 @@ describe("POST /api/v1/campaigns", () => {
     expect(second.status).toBe(200);
     expect(await second.json()).toEqual({ id: "auto_1", created: false, warnings: [] });
 
-    expect(mockTx.automation.create).toHaveBeenCalledTimes(1);
+    expect(mockPrisma.automation.create).toHaveBeenCalledTimes(1);
     // Each request took the per-post lock before looking.
-    expect(mockTx.$queryRaw).toHaveBeenCalledTimes(2);
-    const lockCall = mockTx.$queryRaw.mock.calls[0] as unknown as [
-      TemplateStringsArray,
-      string,
-    ];
-    expect(lockCall[1]).toBe(`campaign:instagram:${account.id}:18000000000000001`);
+    const lock = `lock campaign:instagram:${account.id}:18000000000000001 create`;
+    expect(calls).toEqual([lock, "read", "unlock", lock, "read", "unlock"]);
   });
 
   it("stores the campaign the way the dashboard does", async () => {
@@ -400,7 +427,7 @@ describe("POST /api/v1/campaigns", () => {
       )
     );
 
-    const { data } = mockTx.automation.create.mock.calls[0][0] as {
+    const { data } = mockPrisma.automation.create.mock.calls[0][0] as {
       data: Record<string, unknown>;
     };
     expect(data).toMatchObject({
@@ -445,7 +472,7 @@ describe("POST /api/v1/campaigns", () => {
         })
       )
     );
-    const { data } = mockTx.automation.create.mock.calls[0][0] as {
+    const { data } = mockPrisma.automation.create.mock.calls[0][0] as {
       data: Record<string, unknown>;
     };
     expect(data).toMatchObject({
@@ -457,7 +484,7 @@ describe("POST /api/v1/campaigns", () => {
 
   it("leaves the prompt to the generic default when a gated campaign sends none", async () => {
     await postCampaign(campaignRequest(validInstagramBody({ requireFollow: true })));
-    const { data } = mockTx.automation.create.mock.calls[0][0] as {
+    const { data } = mockPrisma.automation.create.mock.calls[0][0] as {
       data: Record<string, unknown>;
     };
     expect(data).toMatchObject({
@@ -474,7 +501,7 @@ describe("POST /api/v1/campaigns", () => {
       )
     );
     expect(res.status).toBe(400);
-    expect(mockTx.automation.create).not.toHaveBeenCalled();
+    expect(mockPrisma.automation.create).not.toHaveBeenCalled();
   });
 
   it("creates no tracked link when there is no linkUrl", async () => {
@@ -489,7 +516,7 @@ describe("POST /api/v1/campaigns", () => {
         })
       )
     );
-    const { data } = mockTx.automation.create.mock.calls[0][0] as {
+    const { data } = mockPrisma.automation.create.mock.calls[0][0] as {
       data: Record<string, unknown>;
     };
     expect(data.trackedLinks).toBeUndefined();
@@ -498,7 +525,7 @@ describe("POST /api/v1/campaigns", () => {
   });
 
   it("warns about any-post and next-reel campaigns on the same account", async () => {
-    mockTx.automation.findMany.mockResolvedValue([
+    mockPrisma.automation.findMany.mockResolvedValue([
       { name: "Evergreen", matchAnyPost: true, pendingNextReel: false },
       { name: "Next one", matchAnyPost: false, pendingNextReel: true },
     ]);
@@ -510,7 +537,7 @@ describe("POST /api/v1/campaigns", () => {
       'Active campaign "Evergreen" matches comments on any post, so a matching comment on this reel can get two replies and two DMs.',
       'Campaign "Next one" is waiting for the next reel, so attach-next-reel may bind it to this reel as well.',
     ]);
-    expect(mockTx.automation.findMany).toHaveBeenCalledWith(
+    expect(mockPrisma.automation.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({
           instagramAccountId: account.id,
@@ -526,7 +553,7 @@ describe("POST /api/v1/campaigns", () => {
     expect(first.status).toBe(201);
     expect(await first.json()).toEqual({ id: "auto_1", created: true, warnings: [] });
 
-    const { data } = mockTx.automation.create.mock.calls[0][0] as {
+    const { data } = mockPrisma.automation.create.mock.calls[0][0] as {
       data: Record<string, unknown>;
     };
     expect(data).toMatchObject({
@@ -551,15 +578,12 @@ describe("POST /api/v1/campaigns", () => {
     const second = await postCampaign(campaignRequest(validYouTubeBody()));
     expect(second.status).toBe(200);
     expect(await second.json()).toEqual({ id: "auto_1", created: false, warnings: [] });
-    expect(mockTx.automation.create).toHaveBeenCalledTimes(1);
+    expect(mockPrisma.automation.create).toHaveBeenCalledTimes(1);
 
-    const lockCall = mockTx.$queryRaw.mock.calls[0] as unknown as [
-      TemplateStringsArray,
-      string,
-    ];
-    expect(lockCall[1]).toBe(`campaign:youtube:${channel.id}:dQw4w9WgXcQ`);
+    const lock = `lock campaign:youtube:${channel.id}:dQw4w9WgXcQ create`;
+    expect(calls).toEqual([lock, "read", "unlock", lock, "read", "unlock"]);
     // YouTube has no any-post campaigns, so no overlap query runs.
-    expect(mockTx.automation.findMany).not.toHaveBeenCalled();
+    expect(mockPrisma.automation.findMany).not.toHaveBeenCalled();
   });
 
   it("stores a replyContext without canned replies, and keeps it current", async () => {
@@ -569,7 +593,7 @@ describe("POST /api/v1/campaigns", () => {
     });
     const first = await postCampaign(campaignRequest(body));
     expect(first.status).toBe(201);
-    const { data } = mockTx.automation.create.mock.calls[0][0] as {
+    const { data } = mockPrisma.automation.create.mock.calls[0][0] as {
       data: Record<string, unknown>;
     };
     expect(data).toMatchObject({
@@ -580,30 +604,30 @@ describe("POST /api/v1/campaigns", () => {
 
     // The same context changes nothing.
     await postCampaign(campaignRequest(body));
-    expect(mockTx.automation.update).not.toHaveBeenCalled();
+    expect(mockPrisma.automation.update).not.toHaveBeenCalled();
 
     // A newer context replaces the stored one on the existing campaign.
     const again = await postCampaign(
       campaignRequest({ ...body, replyContext: "The board voted him back on 23 Nov." })
     );
     expect(await again.json()).toEqual({ id: "auto_1", created: false, warnings: [] });
-    expect(mockTx.automation.update).toHaveBeenCalledWith({
+    expect(mockPrisma.automation.update).toHaveBeenCalledWith({
       where: { id: "auto_1" },
       data: { replyContext: "The board voted him back on 23 Nov." },
     });
-    expect(mockTx.automation.create).toHaveBeenCalledTimes(1);
+    expect(mockPrisma.automation.create).toHaveBeenCalledTimes(1);
   });
 
   it("stores an Instagram replyContext and keeps it current", async () => {
     const body = validInstagramBody({ publicReplies: undefined, replyContext: "Context A." });
     await postCampaign(campaignRequest(body));
-    const { data } = mockTx.automation.create.mock.calls[0][0] as {
+    const { data } = mockPrisma.automation.create.mock.calls[0][0] as {
       data: Record<string, unknown>;
     };
     expect(data).toMatchObject({ publicReplyMessages: [], replyContext: "Context A." });
 
     await postCampaign(campaignRequest({ ...body, replyContext: "Context B." }));
-    expect(mockTx.automation.update).toHaveBeenCalledWith({
+    expect(mockPrisma.automation.update).toHaveBeenCalledWith({
       where: { id: "auto_1" },
       data: { replyContext: "Context B." },
     });
@@ -621,6 +645,6 @@ describe("POST /api/v1/campaigns", () => {
     });
     res = await postCampaign(campaignRequest(validYouTubeBody()));
     expect(res.status).toBe(404);
-    expect(mockTx.automation.create).not.toHaveBeenCalled();
+    expect(mockPrisma.automation.create).not.toHaveBeenCalled();
   });
 });

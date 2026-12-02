@@ -4,33 +4,33 @@
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-const findFirst = vi.fn();
-vi.mock("@/lib/db/client", () => ({ prisma: { user: { findFirst } } }));
+const queryRaw = vi.fn();
+vi.mock("@/lib/db/client", () => ({ prisma: { $queryRaw: queryRaw } }));
 
 const { canSignIn } = await import("../lib/auth-gate");
 
 beforeEach(() => {
-  findFirst.mockReset();
+  queryRaw.mockReset();
 });
 
 describe("canSignIn", () => {
   it("lets an existing account in, matching the email without case", async () => {
-    findFirst.mockResolvedValue({ id: "u1" });
+    queryRaw.mockResolvedValue([{ id: "u1" }]);
     expect(await canSignIn(" Owner@Example.com ")).toBe(true);
-    expect(findFirst).toHaveBeenCalledWith({
-      where: { email: { equals: "Owner@Example.com", mode: "insensitive" } },
-      select: { id: true },
-    });
+    expect(queryRaw).toHaveBeenCalledTimes(1);
+    const [strings, ...values] = queryRaw.mock.calls[0];
+    expect(values).toEqual(["Owner@Example.com"]);
+    expect((strings as string[]).join("?")).toMatch(/COLLATE NOCASE/);
   });
 
   it("refuses an email with no account, so none is created", async () => {
-    findFirst.mockResolvedValue(null);
+    queryRaw.mockResolvedValue([]);
     expect(await canSignIn("stranger@example.com")).toBe(false);
   });
 
   it("refuses a missing or blank email without asking the database", async () => {
     expect(await canSignIn(undefined)).toBe(false);
     expect(await canSignIn("   ")).toBe(false);
-    expect(findFirst).not.toHaveBeenCalled();
+    expect(queryRaw).not.toHaveBeenCalled();
   });
 });

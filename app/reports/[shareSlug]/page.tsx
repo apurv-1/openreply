@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { stringList } from "@/lib/db/json";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { getCampaignReportBySlug } from "@/lib/reports/data";
@@ -259,7 +260,7 @@ export default async function ReportPage({ params }: ReportPageProps) {
                 Keywords
               </p>
               <div className="mt-3 flex flex-wrap gap-2">
-                {report.campaign.keywords.map((keyword) => (
+                {stringList(report.campaign.keywords).map((keyword) => (
                   <span
                     key={keyword}
                     className="border border-white/10 bg-zinc-950 px-2 py-1 text-xs font-semibold text-zinc-300"
