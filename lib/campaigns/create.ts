@@ -118,6 +118,7 @@ export async function createInstagramCampaign(
       publicReplyMessage: input.publicReplyEnabled
         ? publicReplyList[0] ?? input.publicReplyMessage ?? null
         : null,
+      replyContext: input.replyContext ?? null,
       isActive: input.isActive,
       wholeWordMatch: input.wholeWordMatch,
       workspaceId,
@@ -144,7 +145,13 @@ export async function createYouTubeCampaign(
     youtubeChannelId: string;
     input: Pick<
       V1YouTubeCampaignInput,
-      "name" | "postId" | "postUrl" | "keywords" | "matchAnyWord" | "publicReplies"
+            | "name"
+      | "postId"
+      | "postUrl"
+      | "keywords"
+      | "matchAnyWord"
+      | "publicReplies"
+      | "replyContext"
     >;
   }
 ): Promise<Automation> {
@@ -164,13 +171,27 @@ export async function createYouTubeCampaign(
       wholeWordMatch: true,
       dmMessage: null,
       publicReplyEnabled: true,
-      publicReplyMessages: input.publicReplies,
-      publicReplyMessage: input.publicReplies[0] ?? null,
+      publicReplyMessages: input.publicReplies ?? [],
+      publicReplyMessage: input.publicReplies?.[0] ?? null,
+      replyContext: input.replyContext ?? null,
       isActive: true,
       // Reports show DM metrics, so a YouTube campaign has none to share.
       reportShareEnabled: false,
       reportShareSlug: generateReportShareSlug(),
     },
+  });
+}
+
+/** Stores a newer replyContext on an existing campaign. */
+async function syncReplyContext(
+  db: Db,
+  automation: Automation,
+  replyContext: string | undefined
+): Promise<Automation> {
+  if (!replyContext || replyContext === automation.replyContext) return automation;
+  return db.automation.update({
+    where: { id: automation.id },
+    data: { replyContext },
   });
 }
 
@@ -193,9 +214,12 @@ export function v1ToInstagramInput(
     openingDmMessage: body.openingDm?.message,
     openingDmButtonLabel: body.openingDm?.button,
     requireFollow: body.requireFollow,
+    followPromptMessage: body.followPrompt?.message,
+    followPromptButtonLabel: body.followPrompt?.button,
     followUpEnabled: false,
     publicReplyEnabled: true,
-    publicReplyMessages: body.publicReplies,
+    publicReplyMessages: body.publicReplies ?? [],
+    replyContext: body.replyContext,
     isActive: true,
     wholeWordMatch: true,
   };
@@ -211,7 +235,9 @@ export function v1ToInstagramInput(
  * several campaigns exist, the oldest one is returned.
  *
  * An existing campaign is returned as it is, even if the body differs. The
- * request only seeds the campaign; later edits happen in the dashboard.
+ * request only seeds the campaign; later edits happen in the dashboard. The
+ * one exception is replyContext: the publisher owns what the post says, so a
+ * request that sends one replaces the stored context.
  */
 export async function createOrGetPostCampaign(args: {
   workspaceId: string;
@@ -233,7 +259,10 @@ export async function createOrGetPostCampaign(args: {
         orderBy: { createdAt: "asc" },
       });
       // YouTube has no any-post or next-reel campaigns, so nothing can overlap.
-      if (existing) return { automation: existing, created: false, warnings: [] };
+      if (existing) {
+        const automation = await syncReplyContext(tx, existing, body.replyContext);
+        return { automation, created: false, warnings: [] };
+      }
       const automation = await createYouTubeCampaign(tx, {
         workspaceId,
         youtubeChannelId: accountDbId,
@@ -247,13 +276,13 @@ export async function createOrGetPostCampaign(args: {
       orderBy: { createdAt: "asc" },
     });
 
-    const automation =
-      existing ??
-      (await createInstagramCampaign(tx, {
+    const automation = existing
+      ? await syncReplyContext(tx, existing, body.replyContext)
+      : await createInstagramCampaign(tx, {
         workspaceId,
         instagramAccountId: accountDbId,
         input: v1ToInstagramInput(body),
-      }));
+      });
 
     const warnings = await overlapWarnings(tx, accountDbId, automation.id);
     return { automation, created: !existing, warnings };

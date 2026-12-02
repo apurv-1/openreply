@@ -31,6 +31,7 @@ interface Campaign {
   publicReplyEnabled: boolean;
   publicReplyMessage: string | null;
   publicReplyMessages: string[];
+  replyContext: string | null;
   requireFollow: boolean;
   followPromptMessage: string | null;
   followPromptButtonLabel: string | null;
@@ -274,6 +275,7 @@ export default function CampaignsPage() {
           openingDmButtonLabel: auto.openingDmButtonLabel,
           publicReplyEnabled: auto.publicReplyEnabled,
           publicReplyMessages: auto.publicReplyMessages,
+          replyContext: auto.replyContext,
           trackedDestinationUrl: auto.trackedLinks[0]?.destinationUrl ?? "",
           secondaryDestinationUrl: auto.trackedLinks[1]?.destinationUrl ?? "",
           secondaryButtonLabel: auto.trackedLinks[1]?.label ?? "Open link",
@@ -510,7 +512,12 @@ export default function CampaignsPage() {
 
                 {/* DM preview, or the first public reply on YouTube */}
                 <p className="text-sm text-muted truncate">
-                  &ldquo;{auto.dmMessage ?? auto.publicReplyMessages[0] ?? ""}&rdquo;
+                  &ldquo;
+                  {auto.dmMessage ??
+                    auto.publicReplyMessages[0] ??
+                    auto.replyContext ??
+                    ""}
+                  &rdquo;
                 </p>
 
                 {/* Stats */}
@@ -524,7 +531,11 @@ export default function CampaignsPage() {
                     <span>·</span>
                     <span>{auto.analytics.failed} failed</span>
                     <span>·</span>
-                    <span>{auto.publicReplyMessages.length} replies in rotation</span>
+                    <span>
+                      {auto.replyContext
+                        ? "Replies written per comment"
+                        : `${auto.publicReplyMessages.length} replies in rotation`}
+                    </span>
                   </div>
                 ) : (
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-2 mt-3 text-xs text-zinc-500">

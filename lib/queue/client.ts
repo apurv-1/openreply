@@ -29,9 +29,11 @@ export interface ProcessCommentJob {
   commenterId: string;
   commenterName?: string;
   mediaId: string;
+  /** Set when the comment is a reply inside another comment's thread. */
+  parentId?: string;
   requeueAttempt?: number;
   // Which path enqueued this comment. Recorded in the shared ProcessedComment
-  // dedup store so the reconciler can tell webhook- from polling-caught comments.
+  // dedup store, which tells webhook- from polling-caught comments.
   source?: CommentSource;
 }
 
@@ -58,8 +60,8 @@ export function getDMQueue(): Queue<DmQueueJob> {
         removeOnComplete: { count: 1000 }, // Keep last 1000 completed jobs
         // Clear failed jobs shortly after they exhaust retries. Job ids are
         // deterministic (comment_<acct>_<id>), so a retained failed job would
-        // block the polling reconciler from ever retrying that comment. Clearing
-        // them lets a later sweep re-enqueue and try again once a transient
+        // block a redelivered webhook from ever retrying that comment. Clearing
+        // them lets a later delivery re-enqueue and try again once a transient
         // failure (e.g. an Instagram rate-limit window) has passed. Failure
         // detail is still preserved in DmLog.
         removeOnFail: { age: 300, count: 2000 },

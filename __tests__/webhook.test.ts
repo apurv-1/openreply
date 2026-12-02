@@ -125,6 +125,32 @@ describe("parseCommentEvents", () => {
     });
   });
 
+  it("carries parent_id for a reply inside a comment thread", () => {
+    const payload = {
+      object: "instagram",
+      entry: [
+        {
+          id: "page_123",
+          time: 1234567890,
+          changes: [
+            {
+              field: "comments",
+              value: {
+                id: "comment_457",
+                parent_id: "comment_456",
+                text: "Not true",
+                from: { id: "user_789", username: "testuser" },
+                media: { id: "media_101" },
+              },
+            },
+          ],
+        },
+      ],
+    };
+
+    expect(parseCommentEvents(payload)[0].parentId).toBe("comment_456");
+  });
+
   it("should ignore non-instagram objects", () => {
     const payload = {
       object: "page",

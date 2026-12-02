@@ -9,7 +9,7 @@ If you would rather have an AI assistant drive most of this, skip to [Set it up 
 OpenReply is two processes and two datastores.
 
 - Web app and API: Next.js. Serves the dashboard, the OAuth callback, and the incoming webhook. Runs well on Vercel.
-- Worker: a long-running Node process (`npm run worker`) that consumes the send queue and runs the polling reconciler. It cannot run on Vercel, because serverless functions are short-lived and a queue consumer has to stay up. Railway, Render, Fly, or any always-on box works.
+- Worker: a long-running Node process (`npm run worker`) that consumes the send queue and polls YouTube reply campaigns. It cannot run on Vercel, because serverless functions are short-lived and a queue consumer has to stay up. Railway, Render, Fly, or any always-on box works.
 - PostgreSQL: campaigns, logs, accounts, sessions.
 - Redis: the BullMQ send queue and the per-account rate limiter.
 
@@ -76,7 +76,7 @@ DATABASE_URL="postgresql://...proxy.rlwy.net.../railway" npm run db:migrate
 3. Deploy. The build runs `prisma generate` before `next build`, so the Prisma client is generated even though it is gitignored.
 4. The daily token-refresh cron is wired up in `vercel.json`.
 
-Note on crons: Vercel's free plan allows each cron to run at most once per day. The repo's crons are set to daily for that reason. The comment polling reconciler does not use a Vercel cron; it runs inside the Railway worker on its own interval, so the free plan is not a constraint there. Set `CRON_SECRET` to at least 32 characters: Vercel sends it as the bearer token on every cron call, and the cron routes refuse every request when it is unset or shorter.
+Note on crons: Vercel's free plan allows each cron to run at most once per day. The repo's crons are set to daily for that reason. The YouTube reply poller does not use a Vercel cron; it runs inside the worker on its own interval, so the free plan is not a constraint there. Set `CRON_SECRET` to at least 32 characters: Vercel sends it as the bearer token on every cron call, and the cron routes refuse every request when it is unset or shorter.
 
 Optional custom domain: if you want `openreply.yoursite.com` instead of the Vercel URL, add it in Vercel under Domains and make it primary. Then update `NEXTAUTH_URL` and the two Meta URLs (Step 7 and Step 8 below) to the new domain, and update the worker's `NEXTAUTH_URL` too, or tracked links in DMs will point at the old domain.
 
@@ -99,8 +99,8 @@ A checkout from before the development file had a project name runs it as `openr
 | `redis` | Redis 7 with a password and append-only persistence. No host port. |
 | `migrate` | Runs `prisma migrate deploy` once per `up`, then exits. `web` and `worker` start only after it succeeds. |
 | `web` | `next start` on port 3000. Published on the Mac at `127.0.0.1:3555` only. Also joins the external `reels` network as `openreply-web`, so other local stacks can call it without leaving the Mac. |
-| `worker` | The DM worker, the Instagram polling reconciler and the YouTube reply poller. |
-| `cron` | Busybox `crond`. Calls the three cron routes on `web` over the internal network (schedule below). |
+| `worker` | The DM worker and the YouTube reply poller. |
+| `cron` | Busybox `crond`. Calls the four cron routes on `web` over the internal network (schedule below). |
 | `cloudflared` | The tunnel. It starts only with the `tunnel` profile, so the rest of the stack runs before a tunnel exists. |
 
 `web`, `worker` and `migrate` share one image built from the `Dockerfile`.
@@ -115,6 +115,7 @@ The cron container runs these jobs, in UTC:
 | Route | Schedule | Why |
 | --- | --- | --- |
 | `attach-next-reel` | every 15 minutes | A "next reel" campaign should bind within minutes of the reel going live. The once-a-day limit only existed because of Vercel's free plan. |
+| `pull-campaigns` | every 5 minutes | Fetches campaign requests from the reel publisher and checks in with it. See [Campaigns from the reel publisher](#campaigns-from-the-reel-publisher). |
 | `refresh-tokens` | 05:00 daily | Same time as `vercel.json`. |
 | `snapshot-followers` | 07:00 daily | Same time as `vercel.json`. |
 
@@ -138,7 +139,8 @@ Add these to `.env` next to the variables in the [table below](#environment-vari
 | `POSTGRES_PASSWORD` | postgres, and the database URL compose builds for the app | `openssl rand -hex 24`. Hex needs no URL encoding. |
 | `REDIS_PASSWORD` | redis, and the Redis URL compose builds for the app | `openssl rand -hex 24` |
 | `CRON_SECRET` | web, cron | `openssl rand -hex 32`. Required, at least 32 characters, with no fallback. |
-| `OPENREPLY_API_KEY` | web (`/api/v1`) | `openssl rand -hex 32`. At least 32 characters. The reel publisher sends the same value. |
+| `OPENREPLY_API_KEY` | web (`/api/v1`, `pull-campaigns`) | `openssl rand -hex 32`. At least 32 characters. It must equal the reel publisher's `OPENREPLY_API_KEY` secret, because openreply sends it as the bearer when it pulls from the publisher. |
+| `PUBLISHER_URL` | web (`pull-campaigns`) | Optional. Where the reel publisher runs. Defaults to `https://openreply.clipkit.cloud/publish`. |
 | `COMPOSE_PROFILES` | compose | Leave it unset until the tunnel exists. Then set it to `tunnel`, so `cloudflared` starts. |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | web, worker | Optional, for YouTube reply campaigns. See [YouTube reply campaigns](#youtube-reply-campaigns). |
 | `GOOGLE_REDIRECT_URI` | web | `http://127.0.0.1:3555/api/youtube/callback` on the Mac. |
@@ -158,11 +160,10 @@ Keep `DATABASE_URL` and `REDIS_URL` pointing at localhost for `npm run dev`.
 
 ### Before the tunnel exists
 
-On the Mac alone, the dashboard, YouTube reply campaigns and the reel publisher's `/api/v1` calls all work.
+On the Mac alone, the dashboard and YouTube reply campaigns work, and openreply still pulls campaign requests from the reel publisher, because the Mac makes that call outward.
 Instagram works only in part, for two reasons:
 
-- Meta cannot reach the Mac, so comment webhooks do not arrive.
-  The worker's polling reconciler still finds new comments every 5 minutes (`COMMENT_POLL_INTERVAL_MS`).
+- Meta cannot reach the Mac, so comment webhooks do not arrive, and Instagram campaigns act on nothing until the tunnel is up.
 - Tracked links in DMs are built from `NEXTAUTH_URL`.
   While it is `http://127.0.0.1:3555`, a DM that contains `{link}` sends the commenter a link that only this Mac can open.
   So do not start an Instagram campaign whose DM has a link until the tunnel is up and `NEXTAUTH_URL` is the public hostname.
@@ -177,7 +178,7 @@ Do this once, in this order, from the checkout you keep.
    - In Vercel, open the project's Settings, then Cron Jobs, and disable them.
    Leave the Vercel web deployment up for now.
    Meta still sends webhooks there and still checks the privacy, terms and data-deletion pages on that domain until you [point Meta at the new hostname](#point-meta-at-the-new-hostname).
-   The old deployment's comment webhooks are no longer acted on once its worker is gone, and the Mac's reconciler picks those comments up instead.
+   The old deployment's comment webhooks are no longer acted on once its worker is gone, so point Meta at the new hostname soon after.
 
 2. Start PostgreSQL on its own:
 
@@ -319,29 +320,51 @@ Copy `.env.example` to `.env` for local work, or set these in Vercel and Railway
 
 `ENCRYPTION_KEY` must be exactly 64 hex characters or the app throws on boot.
 
-Optional, for tuning the polling reconciler (defaults are fine to start):
-
-| Variable | Default | What it does |
-| --- | --- | --- |
-| `COMMENT_POLL_INTERVAL_MS` | `300000` | How often the worker sweeps for missed comments (5 min). |
-| `COMMENT_POLL_MAX_PER_SWEEP` | `30` | Max new comments each campaign acts on per sweep. Keep it conservative; higher gets closer to Instagram's rate limits. |
-| `COMMENT_POLL_LOOKBACK_HOURS` | `72` | How far back a sweep considers comments. YouTube campaigns use it too. |
-
 Optional, for YouTube reply campaigns:
 
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | none | The Google OAuth client. Without them the Connect YouTube button reports the missing names. |
 | `GOOGLE_REDIRECT_URI` | none | Where Google returns after sign-in. A loopback address for a Desktop client. |
-| `YOUTUBE_POLL_INTERVAL_MS` | `300000` | How often the worker's YouTube sweep runs (5 min). Each campaign also has its own cadence by age. |
+| `YOUTUBE_POLL_INTERVAL_MS` | `3600000` | How often the worker's YouTube sweep runs (1 hour). Campaigns older than 30 days are polled every 6 hours. |
+| `COMMENT_POLL_LOOKBACK_HOURS` | `72` | How far before a new campaign's creation the YouTube sweep looks for comments. |
 | `YOUTUBE_DAILY_QUOTA_CAP` | `8000` | The YouTube Data API units openreply may use per day, out of the project's 10,000. |
 | `YOUTUBE_MAX_REPLIES_PER_SWEEP` | `20` | Max replies one sweep sends across all campaigns (50 units each). |
+
+Optional, for written public replies (see "Written replies" below):
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `ADAPTION_API_KEY` | none | Adaption API key. Without it, campaigns with a reply context post no public replies. |
+| `ADAPTION_MODEL` | `glm-5.2` | The Adaption model that writes the replies. |
+
+## Campaigns from the reel publisher
+
+The reel publisher runs on Cloudflare, and it creates one reply campaign for every reel it posts.
+The Mac can be off for long stretches, so posting never waits for openreply.
+The publisher cannot call openreply's `/api/v1` API either, because that API refuses every request that comes through the tunnel.
+Instead, the publisher keeps the campaign requests it would have sent in an outbox, and openreply pulls them.
+
+Every 5 minutes, the `pull-campaigns` cron route does three things in order.
+First, it fetches the outbox with `GET <PUBLISHER_URL>/openreply/outbox`.
+Second, it applies each request one at a time, through the same code as `POST /api/v1/campaigns`.
+Third, it sends the results back with `POST <PUBLISHER_URL>/openreply/outbox`, together with every Instagram account and YouTube channel openreply has and whether each one is connected.
+
+That POST is also a check-in, so openreply sends it even when the outbox is empty.
+The publisher uses the latest check-in to decide whether an account is connected.
+When the Mac has not checked in for 30 minutes, the publisher still posts, and the campaign is created once the Mac is back.
+Applying a request twice is safe, because a campaign is created once per account and post and then only updated.
+
+Both calls send `OPENREPLY_API_KEY` as the bearer token, so it must equal the publisher's secret of the same name.
+That key only lets the Mac exchange campaign requests with the publisher, and the publisher accepts no other key on those two routes.
+`PUBLISHER_URL` is optional and defaults to `https://openreply.clipkit.cloud/publish`.
+When the publisher cannot be reached, the cron log shows the run as failed, and one warning per hour appears in the operational events.
 
 ## YouTube reply campaigns
 
 YouTube has no DMs and no comment webhooks.
 A YouTube campaign therefore replies publicly to matching comments on one video, and the worker finds new comments by polling.
-YouTube campaigns are created by the reel publisher through `POST /api/v1/campaigns`.
+YouTube campaigns are created by the reel publisher, through the requests openreply pulls from it (see [Campaigns from the reel publisher](#campaigns-from-the-reel-publisher)).
 The dashboard shows them, pauses them and deletes them, but it does not create or edit them.
 
 ### Google client
@@ -371,9 +394,34 @@ When the cap is reached, one warning appears in the operational events and repli
 ### Spam filters
 
 Templated replies on every comment can be held by YouTube's spam filters.
-Each comment gets the reply text used least so far on that campaign, and each sweep sends at most `YOUTUBE_MAX_REPLIES_PER_SWEEP` replies.
+Written replies avoid the pattern. A campaign without a reply context gives each comment the reply text used least so far on that campaign.
+Either way, each sweep sends at most `YOUTUBE_MAX_REPLIES_PER_SWEEP` replies.
 A reply that fails is tried up to 3 times, and the newest failure shows on the campaign as "Last failed reply".
 If Google rejects the channel's refresh token, Settings shows the channel as needing to be connected again, and its campaigns pause until it is.
+
+## Written replies
+
+A campaign can carry a reply context: what the post says, such as its title, caption, description and pinned question.
+The reel publisher sends one with every campaign it creates, and sends it again whenever it changes.
+For such a campaign, ordinary comments get a public reply written for that one comment.
+On YouTube that is every comment the campaign matches.
+On Instagram it is every top-level comment on the campaign's own post that has no trigger word.
+Those comments get no DM, and replies inside a comment thread are left alone.
+
+Instagram comments with a trigger word work as before.
+They get the DM and a public reply from the campaign's rotation, because that reply only has to say the DM was sent.
+
+The worker sends the context and the comment to a model on [Adaption](https://docs.adaptionlabs.ai), through its OpenAI-compatible chat completions endpoint.
+The model either writes a short reply or decides that no reply is better, for spam, insults, jokes that need no answer and anything off topic.
+The code and the prompt are in `lib/replies/writer.ts`.
+
+The written text is recorded before it is sent, so a retry posts the same text without asking the model again.
+YouTube records each outcome in its reply log, with `SKIPPED` for a comment the model left alone.
+Instagram records ordinary comments in `InstagramReplyLog`, apart from the DM log, so DM counts and plan limits only count DMs.
+When the model cannot be reached or its answer breaks a rule, such as a link or a reply over 280 characters, nothing is posted.
+YouTube asks again on the next sweep.
+Instagram tries the comment again with the worker's backoff, up to 3 times.
+A campaign without a reply context keeps the old behaviour and rotates through its list of replies.
 
 ## The Meta app
 
@@ -476,7 +524,7 @@ Meta's `/me` returns two IDs. The `id` field is app-scoped. The `user_id` field 
 
 Hit `/api/health` any time. It reports the database, Redis, queue, and worker heartbeat. If `worker.healthy` is false, the worker is not running or cannot reach Redis, and no DM will send even though webhooks are being received.
 
-If you want to inspect where a comment stopped, the Postgres tables tell you: `WebhookEvent` for delivery, `DmLog` for send status and errors, `OperationalEvent` for worker crashes and the polling reconciler's sweep logs.
+If you want to inspect where a comment stopped, the Postgres tables tell you: `WebhookEvent` for delivery, `DmLog` for send status and errors, `OperationalEvent` for worker crashes and YouTube sweep errors.
 
 ## Local development
 

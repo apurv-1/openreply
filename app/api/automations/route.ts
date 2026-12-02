@@ -470,6 +470,7 @@ const YOUTUBE_EDITABLE_FIELDS = new Set([
   "matchAnyWord",
   "wholeWordMatch",
   "publicReplyMessages",
+  "replyContext",
 ]);
 
 async function updateYouTubeCampaign(
@@ -495,6 +496,7 @@ async function updateYouTubeCampaign(
     keywords: input.keywords,
     matchAnyWord: input.matchAnyWord,
     wholeWordMatch: input.wholeWordMatch,
+    replyContext: input.replyContext,
   };
   if (input.matchAnyWord === true) data.keywords = [];
 
@@ -513,9 +515,14 @@ async function updateYouTubeCampaign(
     const list = [
       ...new Set(input.publicReplyMessages.map((m) => m.trim()).filter(Boolean)),
     ];
-    if (list.length === 0) {
+    const replyContext =
+      input.replyContext !== undefined ? input.replyContext : existing.replyContext;
+    if (list.length === 0 && !replyContext) {
       return NextResponse.json(
-        { success: false, error: "A YouTube campaign needs at least one reply" },
+        {
+          success: false,
+          error: "A YouTube campaign needs a reply context or at least one reply",
+        },
         { status: 400 }
       );
     }

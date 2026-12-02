@@ -15,6 +15,7 @@ const { mockPrisma, mockTx, store } = vi.hoisted(() => {
       findFirst: vi.fn(),
       findMany: vi.fn(),
       create: vi.fn(),
+      update: vi.fn(),
     },
   };
   const mockPrisma = {
@@ -29,6 +30,7 @@ vi.mock("@/lib/db/client", () => ({ prisma: mockPrisma }));
 
 import { GET as getAccount } from "../app/api/v1/accounts/route";
 import { POST as postCampaign } from "../app/api/v1/campaigns/route";
+import { applyV1CampaignRequest } from "../lib/campaigns/v1";
 
 const API_KEY = "k".repeat(40);
 
@@ -138,6 +140,13 @@ beforeEach(() => {
     }
   );
   mockTx.automation.findMany.mockResolvedValue([]);
+  mockTx.automation.update.mockImplementation(
+    async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
+      const row = store.automations.find((a) => a.id === where.id)!;
+      Object.assign(row, data);
+      return row;
+    }
+  );
 });
 
 afterEach(() => {
@@ -305,6 +314,17 @@ describe("POST /api/v1/campaigns validation", () => {
     ).toContainEqual(expect.objectContaining({ path: "publicReplies" }));
   });
 
+  it("needs a replyContext or replies to rotate through", async () => {
+    expect(
+      await issuesFor(validYouTubeBody({ publicReplies: undefined }))
+    ).toContainEqual(expect.objectContaining({ path: "replyContext" }));
+    expect(
+      await issuesFor(
+        validYouTubeBody({ publicReplies: undefined, replyContext: "x".repeat(6001) })
+      )
+    ).toContainEqual(expect.objectContaining({ path: "replyContext" }));
+  });
+
   it("refuses Instagram-only fields on a YouTube body", async () => {
     const issues = await issuesFor({
       platform: "youtube",
@@ -417,6 +437,47 @@ describe("POST /api/v1/campaigns", () => {
     });
   });
 
+  it("stores the reel's own follow prompt with the follow gate", async () => {
+    await postCampaign(
+      campaignRequest(
+        validInstagramBody({
+          requireFollow: true,
+          followPrompt: { message: "Follow first, then tap below.", button: "I'm following" },
+        })
+      )
+    );
+    const { data } = mockTx.automation.create.mock.calls[0][0] as {
+      data: Record<string, unknown>;
+    };
+    expect(data).toMatchObject({
+      requireFollow: true,
+      followPromptMessage: "Follow first, then tap below.",
+      followPromptButtonLabel: "I'm following",
+    });
+  });
+
+  it("leaves the prompt to the generic default when a gated campaign sends none", async () => {
+    await postCampaign(campaignRequest(validInstagramBody({ requireFollow: true })));
+    const { data } = mockTx.automation.create.mock.calls[0][0] as {
+      data: Record<string, unknown>;
+    };
+    expect(data).toMatchObject({
+      requireFollow: true,
+      followPromptMessage: null,
+      followPromptButtonLabel: null,
+    });
+  });
+
+  it("refuses a follow prompt without the follow gate", async () => {
+    const res = await postCampaign(
+      campaignRequest(
+        validInstagramBody({ followPrompt: { message: "Follow first.", button: "Done" } })
+      )
+    );
+    expect(res.status).toBe(400);
+    expect(mockTx.automation.create).not.toHaveBeenCalled();
+  });
+
   it("creates no tracked link when there is no linkUrl", async () => {
     await postCampaign(
       campaignRequest(
@@ -502,6 +563,53 @@ describe("POST /api/v1/campaigns", () => {
     expect(mockTx.automation.findMany).not.toHaveBeenCalled();
   });
 
+  it("stores a replyContext without canned replies, and keeps it current", async () => {
+    const body = validYouTubeBody({
+      publicReplies: undefined,
+      replyContext: "The board voted Jensen Huang back.",
+    });
+    const first = await postCampaign(campaignRequest(body));
+    expect(first.status).toBe(201);
+    const { data } = mockTx.automation.create.mock.calls[0][0] as {
+      data: Record<string, unknown>;
+    };
+    expect(data).toMatchObject({
+      publicReplyMessages: [],
+      publicReplyMessage: null,
+      replyContext: "The board voted Jensen Huang back.",
+    });
+
+    // The same context changes nothing.
+    await postCampaign(campaignRequest(body));
+    expect(mockTx.automation.update).not.toHaveBeenCalled();
+
+    // A newer context replaces the stored one on the existing campaign.
+    const again = await postCampaign(
+      campaignRequest({ ...body, replyContext: "The board voted him back on 23 Nov." })
+    );
+    expect(await again.json()).toEqual({ id: "auto_1", created: false, warnings: [] });
+    expect(mockTx.automation.update).toHaveBeenCalledWith({
+      where: { id: "auto_1" },
+      data: { replyContext: "The board voted him back on 23 Nov." },
+    });
+    expect(mockTx.automation.create).toHaveBeenCalledTimes(1);
+  });
+
+  it("stores an Instagram replyContext and keeps it current", async () => {
+    const body = validInstagramBody({ publicReplies: undefined, replyContext: "Context A." });
+    await postCampaign(campaignRequest(body));
+    const { data } = mockTx.automation.create.mock.calls[0][0] as {
+      data: Record<string, unknown>;
+    };
+    expect(data).toMatchObject({ publicReplyMessages: [], replyContext: "Context A." });
+
+    await postCampaign(campaignRequest({ ...body, replyContext: "Context B." }));
+    expect(mockTx.automation.update).toHaveBeenCalledWith({
+      where: { id: "auto_1" },
+      data: { replyContext: "Context B." },
+    });
+  });
+
   it("returns 404 for an unknown or disconnected YouTube channel", async () => {
     let res = await postCampaign(
       campaignRequest(validYouTubeBody({ externalAccountId: "UCnone" }))
@@ -515,5 +623,33 @@ describe("POST /api/v1/campaigns", () => {
     res = await postCampaign(campaignRequest(validYouTubeBody()));
     expect(res.status).toBe(404);
     expect(mockTx.automation.create).not.toHaveBeenCalled();
+  });
+});
+
+describe("applyV1CampaignRequest", () => {
+  // The publisher puller calls this directly, so it must answer exactly like the route.
+  async function viaRoute(body: unknown) {
+    const res = await postCampaign(campaignRequest(body));
+    return { status: res.status, data: await res.json() };
+  }
+
+  it("answers like the route for create, get, invalid input and unknown accounts", async () => {
+    const cases: unknown[] = [
+      validInstagramBody(),
+      validInstagramBody(),
+      validYouTubeBody(),
+      validInstagramBody({ linkLabel: undefined }),
+      validInstagramBody({ externalAccountId: "999" }),
+      validYouTubeBody({ externalAccountId: "UCnone" }),
+    ];
+    const direct = [];
+    for (const body of cases) direct.push(await applyV1CampaignRequest(body));
+
+    store.automations = [];
+    const routed = [];
+    for (const body of cases) routed.push(await viaRoute(body));
+
+    expect(direct).toEqual(routed);
+    expect(direct.map((r) => r.status)).toEqual([201, 200, 201, 400, 404, 404]);
   });
 });

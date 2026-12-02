@@ -17,6 +17,7 @@ const {
   mockReleaseWorkspaceDMReservation,
   mockSendCommentReply,
   mockReserveInstagramPublicReply,
+  mockWriteReply,
 } = vi.hoisted(() => ({
   mockPrisma: {
     automation: {
@@ -32,6 +33,11 @@ const {
     },
     instagramAccount: {
       findUnique: vi.fn(),
+    },
+    instagramReplyLog: {
+      findUnique: vi.fn(),
+      create: vi.fn(),
+      update: vi.fn(),
     },
     operationalEvent: {
       create: vi.fn(),
@@ -52,6 +58,7 @@ const {
   mockReleaseWorkspaceDMReservation: vi.fn(),
   mockSendCommentReply: vi.fn(),
   mockReserveInstagramPublicReply: vi.fn(),
+  mockWriteReply: vi.fn(),
 }));
 
 vi.mock("@/lib/db/client", () => ({
@@ -103,6 +110,8 @@ vi.mock("@/lib/campaigns/reply-rotation", () => ({
   reserveInstagramPublicReply: mockReserveInstagramPublicReply,
 }));
 
+vi.mock("@/lib/replies/writer", () => ({ writeReply: mockWriteReply }));
+
 vi.mock("@/lib/ops/worker-health", () => ({
   recordWorkerAlert: vi.fn(),
 }));
@@ -129,6 +138,11 @@ vi.mock("bullmq", () => {
 });
 
 import { createDMWorker } from "../lib/queue/dm-worker";
+import {
+  DEFAULT_FOLLOW_BUTTON,
+  DEFAULT_FOLLOW_PROMPT,
+  FOLLOW_RECHECK_MESSAGE,
+} from "../lib/campaigns/follow-gate";
 
 const usagePeriodStart = new Date("2026-05-01T00:00:00.000Z");
 
@@ -225,6 +239,9 @@ beforeEach(() => {
     workspaceId: "workspace_123",
   });
   mockPrisma.operationalEvent.create.mockResolvedValue({});
+  mockPrisma.instagramReplyLog.findUnique.mockResolvedValue(null);
+  mockPrisma.instagramReplyLog.create.mockResolvedValue({});
+  mockPrisma.instagramReplyLog.update.mockResolvedValue({});
   mockDecryptToken.mockReturnValue("decrypted_token");
   mockMatchKeywords.mockReturnValue({ matched: true, matchedKeyword: "LINK" });
   mockReserveWorkspaceDMSend.mockResolvedValue({
@@ -757,6 +774,63 @@ describe("DM Worker — Full Pipeline", () => {
     expect(mockReserveWorkspaceDMSend).not.toHaveBeenCalled();
   });
 
+  it("should tell a tapper who still does not follow, and keep the link back", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([]);
+    mockPrisma.automation.findFirst.mockResolvedValue({
+      ...mockAutomation,
+      requireFollow: true,
+      followPromptMessage: "Follow me first, then tap below.",
+      followPromptButtonLabel: "I'm following",
+      trackedLinks: [],
+    });
+    mockGetUserFollowStatus.mockResolvedValue(false);
+
+    const processor = getProcessor();
+    await processor(
+      createMockPostbackJob({
+        instagramAccountId: "ig_456",
+        userId: "commenter_999",
+        payload: "followcheck:auto_789",
+      })
+    );
+
+    // Not the first prompt again: the recheck says they have not followed yet.
+    expect(mockSendDirectMessageWithButton).toHaveBeenCalledWith(
+      "decrypted_token",
+      "ig_456",
+      "commenter_999",
+      FOLLOW_RECHECK_MESSAGE,
+      "I'm following",
+      "followcheck:auto_789"
+    );
+    expect(mockSendDirectMessage).not.toHaveBeenCalled();
+    expect(mockReserveWorkspaceDMSend).not.toHaveBeenCalled();
+  });
+
+  it("should use the generic prompt when a gated campaign has none of its own", async () => {
+    mockGetUserFollowStatus.mockResolvedValue(false);
+    mockPrisma.automation.findMany.mockResolvedValue([
+      {
+        ...mockAutomation,
+        requireFollow: true,
+        followPromptMessage: null,
+        followPromptButtonLabel: null,
+      },
+    ]);
+
+    const processor = getProcessor();
+    await processor(createMockJob());
+
+    expect(mockSendPrivateReplyWithButton).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.anything(),
+      DEFAULT_FOLLOW_PROMPT,
+      DEFAULT_FOLLOW_BUTTON,
+      "followcheck:auto_789"
+    );
+  });
+
   it("should deliver a follow-gated read fallback once the user follows", async () => {
     mockPrisma.automation.findMany.mockResolvedValue([]);
     mockPrisma.automation.findFirst.mockResolvedValue({
@@ -850,5 +924,160 @@ describe("DM Worker - public reply rotation", () => {
       })
     );
     expect(mockSendPrivateReply).toHaveBeenCalled();
+  });
+});
+
+describe("DM Worker - ordinary comments", () => {
+  const campaign = {
+    ...mockAutomation,
+    publicReplyEnabled: true,
+    publicReplyMessages: ["Sent, {username}!", "Check your DMs."],
+    replyContext: "The board voted Jensen Huang back as CEO.",
+  };
+  const ordinaryJob = () =>
+    createMockJob({ ...mockJobData, commentText: "Board is only for taking profits." });
+  const logWhere = {
+    automationId_commentId: { automationId: "auto_789", commentId: "comment_555" },
+  };
+
+  beforeEach(() => {
+    mockPrisma.automation.findMany.mockResolvedValue([campaign]);
+    mockMatchKeywords.mockReturnValue({ matched: false, matchedKeyword: null });
+  });
+
+  it("answers in public with a written reply, recorded before sending, and sends no DM", async () => {
+    mockWriteReply.mockResolvedValue({ action: "reply", text: "The stock agreed with you." });
+    const processor = getProcessor();
+
+    await processor(ordinaryJob());
+
+    expect(mockWriteReply).toHaveBeenCalledWith({
+      platform: "instagram",
+      context: "The board voted Jensen Huang back as CEO.",
+      comment: "Board is only for taking profits.",
+      authorName: "commenter_user",
+    });
+    expect(mockPrisma.instagramReplyLog.create).toHaveBeenCalled();
+    expect(mockPrisma.instagramReplyLog.update).toHaveBeenCalledWith({
+      where: logWhere,
+      data: { replyText: "The stock agreed with you." },
+    });
+    expect(mockSendCommentReply).toHaveBeenCalledWith(
+      "decrypted_token",
+      "comment_555",
+      "The stock agreed with you."
+    );
+    expect(mockPrisma.instagramReplyLog.update).toHaveBeenLastCalledWith({
+      where: logWhere,
+      data: { status: "SENT", replyId: "reply_001", attempts: 1, error: null },
+    });
+    expect(mockReserveInstagramPublicReply).not.toHaveBeenCalled();
+    expect(mockPrisma.dmLog.create).not.toHaveBeenCalled();
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+    expect(mockReserveWorkspaceDMSend).not.toHaveBeenCalled();
+  });
+
+  it("records a skip and posts nothing", async () => {
+    mockWriteReply.mockResolvedValue({ action: "skip", reason: "sexist remark" });
+    const processor = getProcessor();
+
+    await processor(ordinaryJob());
+
+    expect(mockSendCommentReply).not.toHaveBeenCalled();
+    expect(mockPrisma.instagramReplyLog.update).toHaveBeenCalledWith({
+      where: logWhere,
+      data: { status: "SKIPPED", replyText: "sexist remark", attempts: 1, error: null },
+    });
+  });
+
+  it("does nothing for a comment already answered or skipped", async () => {
+    for (const status of ["SENT", "SKIPPED"]) {
+      mockPrisma.instagramReplyLog.findUnique.mockResolvedValue({ status, replyText: "x" });
+      await getProcessor()(ordinaryJob());
+    }
+    expect(mockWriteReply).not.toHaveBeenCalled();
+    expect(mockSendCommentReply).not.toHaveBeenCalled();
+  });
+
+  it("retries a failed send with the text already written, without asking again", async () => {
+    mockPrisma.instagramReplyLog.findUnique.mockResolvedValue({
+      status: "FAILED",
+      replyText: "The stock agreed with you.",
+    });
+    const processor = getProcessor();
+
+    await processor(ordinaryJob());
+
+    expect(mockWriteReply).not.toHaveBeenCalled();
+    expect(mockPrisma.instagramReplyLog.create).not.toHaveBeenCalled();
+    expect(mockSendCommentReply).toHaveBeenCalledWith(
+      "decrypted_token",
+      "comment_555",
+      "The stock agreed with you."
+    );
+  });
+
+  it("records a writer failure and throws so the job is retried", async () => {
+    mockWriteReply.mockRejectedValue(new Error("Adaption answered HTTP 500"));
+    const processor = getProcessor();
+
+    await expect(processor(ordinaryJob())).rejects.toThrow(/HTTP 500/);
+
+    expect(mockSendCommentReply).not.toHaveBeenCalled();
+    expect(mockPrisma.instagramReplyLog.update).toHaveBeenCalledWith({
+      where: logWhere,
+      data: { status: "FAILED", attempts: 1, error: "Adaption answered HTTP 500" },
+    });
+  });
+
+  it("records a missing token without retrying", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([
+      { ...campaign, instagramAccount: { ...campaign.instagramAccount, accessToken: null } },
+    ]);
+    const processor = getProcessor();
+
+    await processor(ordinaryJob());
+
+    expect(mockWriteReply).not.toHaveBeenCalled();
+    expect(mockPrisma.instagramReplyLog.update).toHaveBeenCalledWith({
+      where: logWhere,
+      data: { status: "FAILED", attempts: 1, error: "No Instagram access token available" },
+    });
+  });
+
+  it("leaves replies inside a thread, other posts' campaigns and campaigns without a context alone", async () => {
+    const processor = getProcessor();
+    await processor(createMockJob({ ...mockJobData, parentId: "comment_1" } as typeof mockJobData));
+
+    mockPrisma.automation.findMany.mockResolvedValue([
+      { ...campaign, postId: null, matchAnyPost: true },
+    ]);
+    await processor(ordinaryJob());
+
+    mockPrisma.automation.findMany.mockResolvedValue([{ ...campaign, replyContext: null }]);
+    await processor(ordinaryJob());
+
+    mockPrisma.automation.findMany.mockResolvedValue([{ ...campaign, publicReplyEnabled: false }]);
+    await processor(ordinaryJob());
+
+    expect(mockWriteReply).not.toHaveBeenCalled();
+    expect(mockPrisma.instagramReplyLog.create).not.toHaveBeenCalled();
+  });
+
+  it("gives a trigger comment the fixed DM confirmation, not a written reply", async () => {
+    mockMatchKeywords.mockReturnValue({ matched: true, matchedKeyword: "LINK" });
+    const processor = getProcessor();
+
+    await processor(createMockJob());
+
+    expect(mockWriteReply).not.toHaveBeenCalled();
+    expect(mockReserveInstagramPublicReply).toHaveBeenCalled();
+    expect(mockSendCommentReply).toHaveBeenCalledWith(
+      "decrypted_token",
+      "comment_555",
+      "Sent, commenter_user!"
+    );
+    expect(mockSendPrivateReply).toHaveBeenCalled();
+    expect(mockPrisma.instagramReplyLog.create).not.toHaveBeenCalled();
   });
 });

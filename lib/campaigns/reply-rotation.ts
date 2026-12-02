@@ -88,8 +88,9 @@ export async function reserveInstagramPublicReply(args: {
 }
 
 /**
- * Chooses the reply text for one YouTube comment and records it on the
- * comment's YouTubeReplyLog row, with status PENDING, before anything is sent.
+ * Chooses the reply text for one YouTube comment, or takes the one the reply
+ * writer wrote, and records it on the comment's YouTubeReplyLog row, with
+ * status PENDING, before anything is sent.
  *
  * A row that already exists (a retry after a failure or a lost write) keeps
  * its text and goes back to PENDING. Usage counts PENDING and SENT rows, so a
@@ -104,9 +105,11 @@ export async function reserveYouTubeReply(args: {
     text: string;
   };
   matchedKeyword: string | null;
+  /** The reply written for this comment. Without it, rotation picks one. */
+  text?: string;
   replies: string[];
 }): Promise<{ logId: string; replyText: string }> {
-  const { automationId, comment, matchedKeyword, replies } = args;
+  const { automationId, comment, matchedKeyword, replies, text } = args;
 
   return prisma.$transaction(async (tx) => {
     await lockForTransaction(tx, `reply:${automationId}`);
@@ -128,15 +131,17 @@ export async function reserveYouTubeReply(args: {
       return { logId: existing.id, replyText: existing.replyText };
     }
 
-    const counts = await tx.youTubeReplyLog.groupBy({
-      by: ["replyText"],
-      where: { automationId, status: { in: ["PENDING", "SENT"] } },
-      _count: { _all: true },
-    });
-    const usage = new Map<string, number>();
-    for (const entry of counts) usage.set(entry.replyText, entry._count._all);
-
-    const replyText = chooseLeastUsed(replies, usage);
+    let replyText = text;
+    if (replyText === undefined) {
+      const counts = await tx.youTubeReplyLog.groupBy({
+        by: ["replyText"],
+        where: { automationId, status: { in: ["PENDING", "SENT"] } },
+        _count: { _all: true },
+      });
+      const usage = new Map<string, number>();
+      for (const entry of counts) usage.set(entry.replyText, entry._count._all);
+      replyText = chooseLeastUsed(replies, usage);
+    }
     const created = await tx.youTubeReplyLog.create({
       data: {
         automationId,
