@@ -1,6 +1,5 @@
-import { Worker, type Job } from "bullmq";
+import { DelayedError, Worker, type Job } from "bullmq";
 import {
-  getDMQueue,
   getRedisConnection,
   POSTBACK_JOB_NAME,
   type DmQueueJob,
@@ -10,6 +9,7 @@ import {
 import { prisma } from "@/lib/db/client";
 import {
   MetaApiError,
+  RateLimitError,
   getUserFollowStatus,
   sendCommentReply,
   sendDirectMessage,
@@ -21,7 +21,12 @@ import {
 } from "@/lib/meta/client";
 import { decryptToken } from "@/lib/meta/oauth";
 import { matchKeywords } from "@/lib/utils/keyword-matcher";
-import { reserveDMSlot } from "@/lib/utils/rate-limiter";
+import {
+  DM_INTERVAL_MS,
+  pauseDMs,
+  recordDMAccepted,
+  reserveDMSlot,
+} from "@/lib/utils/rate-limiter";
 import {
   releaseWorkspaceDMReservation,
   reserveWorkspaceDMSend,
@@ -42,6 +47,9 @@ import {
 } from "@/lib/campaigns/follow-gate";
 
 const BACKOFF_DELAYS = [5 * 60 * 1000, 15 * 60 * 1000, 45 * 60 * 1000];
+
+// Instagram accepts a first DM for 7 days after the comment. Stop a day early.
+const DM_WINDOW_MS = 6 * 24 * 60 * 60 * 1000;
 
 function formatError(error: unknown): string {
   if (error instanceof MetaApiError) {
@@ -92,7 +100,10 @@ function buildInlineLinkFallback(
   return extraUrls.length > 0 ? `${base}\n${extraUrls.join("\n")}` : base;
 }
 
-async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
+async function processComment(
+  job: Job<ProcessCommentJob>,
+  token?: string
+): Promise<void> {
   const {
     instagramAccountId,
     commentId,
@@ -101,9 +112,12 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     commenterName,
     mediaId,
   } = job.data;
-  const requeueAttempt = job.data.requeueAttempt ?? 0;
-  // Whether any campaign took this comment as a trigger for a DM.
-  let triggered = false;
+  // The turn this job waited for. The first DM it sends uses it up.
+  let heldSlot = job.data.dmSlotAt;
+  // Set when a DM has to wait; the whole job then moves to that time.
+  let resumeAt: number | null = null;
+  // Campaigns that took this comment as a trigger for a DM.
+  const triggeredIds: string[] = [];
 
   const automations = await prisma.automation.findMany({
     where: {
@@ -146,7 +160,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     if (!matchResult.matched) {
       continue;
     }
-    triggered = true;
+    triggeredIds.push(automation.id);
 
     const existingLog = await prisma.dmLog.findUnique({
       where: {
@@ -260,20 +274,23 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       });
     }
 
-    // Public reply leg — decoupled from the DM and posted first so a DM failure
-    // (e.g. a non-follower whose messaging is restricted) never suppresses it.
-    // Idempotent across retries via publicReplySentAt.
+    // The public reply tells the commenter their DM was sent, so it is posted
+    // only once Instagram has accepted the DM. A failure here never affects the
+    // DM. Idempotent across retries via publicReplySentAt.
     const replyPool =
       automation.publicReplyMessages.length > 0
         ? automation.publicReplyMessages
         : automation.publicReplyMessage
           ? [automation.publicReplyMessage]
           : [];
-    if (
-      automation.publicReplyEnabled &&
-      replyPool.length > 0 &&
-      !existingLog?.publicReplySentAt
-    ) {
+    const postPublicReply = async () => {
+      if (
+        !automation.publicReplyEnabled ||
+        replyPool.length === 0 ||
+        existingLog?.publicReplySentAt
+      ) {
+        return;
+      }
       try {
         // Least-used text first, recorded before sending so a retry reuses it.
         const chosen =
@@ -309,11 +326,35 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
           })
           .catch(() => {});
       }
+    };
+
+    // DM already sent on an earlier pass, so only the public reply is left.
+    if (!needsDm) {
+      await postPublicReply();
+      continue;
     }
 
-    // DM already sent on an earlier pass; the public reply retry above was all
-    // this run needed. Don't re-send the DM.
-    if (!needsDm) continue;
+    // Leaves this comment's DM waiting until `sendAt`, or gives it up when that
+    // is past the time Instagram accepts it.
+    const waitForSlot = async (sendAt: number) => {
+      const firstSeen = existingLog?.createdAt.getTime() ?? Date.now();
+      const expired = sendAt > firstSeen + DM_WINDOW_MS;
+      await prisma.dmLog.update({
+        where: {
+          automationId_commentId: { automationId: automation.id, commentId },
+        },
+        data: expired
+          ? {
+              status: "SKIPPED_RATE_LIMIT",
+              errorMessage: "Instagram's DM limit lasted past its 7-day window",
+            }
+          : {
+              status: "PENDING",
+              errorMessage: `Waiting for Instagram's DM limit until ${new Date(sendAt).toISOString()}`,
+            },
+      });
+      if (!expired) resumeAt = Math.min(resumeAt ?? sendAt, sendAt);
+    };
 
     const usage = await reserveWorkspaceDMSend(automation.workspaceId);
     if (!usage.allowed) {
@@ -333,9 +374,10 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       continue;
     }
 
-    let rateLimit;
+    let waitUntil: number | null;
     try {
-      rateLimit = await reserveDMSlot(instagramAccountId, requeueAttempt);
+      waitUntil = await reserveDMSlot(instagramAccountId, heldSlot);
+      heldSlot = undefined;
     } catch (error) {
       await releaseWorkspaceDMReservation(
         automation.workspaceId,
@@ -357,57 +399,13 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       throw error;
     }
 
-    if (!rateLimit.allowed) {
+    if (waitUntil !== null) {
       await releaseWorkspaceDMReservation(
         automation.workspaceId,
         usage.periodStart
       );
-
-      if (rateLimit.shouldSkip) {
-        await prisma.dmLog.update({
-          where: {
-            automationId_commentId: {
-              automationId: automation.id,
-              commentId,
-            },
-          },
-          data: {
-            status: "SKIPPED_RATE_LIMIT",
-            matchedKeyword: matchResult.matchedKeyword,
-            errorMessage: "Hourly Instagram DM rate limit reached",
-          },
-        });
-        continue;
-      }
-
-      if (rateLimit.shouldRequeue) {
-        await prisma.dmLog.update({
-          where: {
-            automationId_commentId: {
-              automationId: automation.id,
-              commentId,
-            },
-          },
-          data: {
-            status: "PENDING",
-            matchedKeyword: matchResult.matchedKeyword,
-            errorMessage: "Hourly rate limit hit; retry scheduled",
-          },
-        });
-
-        await getDMQueue().add(
-          "process-comment",
-          {
-            ...job.data,
-            requeueAttempt: requeueAttempt + 1,
-          },
-          {
-            delay: rateLimit.requeueDelayMs,
-            jobId: `comment_${instagramAccountId}_${commentId}_retry_${requeueAttempt + 1}`,
-          }
-        );
-        continue;
-      }
+      await waitForSlot(waitUntil);
+      continue;
     }
 
     // With an opening DM, the private reply is a button message; tapping it
@@ -482,6 +480,8 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
             buttons
           );
         } catch (buttonError) {
+          // A second send right after a rate limit would only be refused too.
+          if (buttonError instanceof RateLimitError) throw buttonError;
           // Button template rejected; send as text with inline links instead.
           console.log(
             "[DM Worker] Button template rejected, falling back to inline link:",
@@ -533,6 +533,17 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
         usage.periodStart
       );
 
+      // Not a failure of this DM: Instagram wants fewer of them for a while.
+      // Pause them all and wait, without using up one of the job's attempts.
+      if (error instanceof RateLimitError) {
+        const pausedUntil = await pauseDMs(instagramAccountId);
+        await recordDMPause(automation.workspaceId, pausedUntil, error);
+        // One interval behind the others, so a different DM is tried first. If
+        // only this one is refused, it cannot hold everyone else up.
+        await waitForSlot(pausedUntil + DM_INTERVAL_MS);
+        continue;
+      }
+
       await prisma.dmLog.update({
         where: {
           automationId_commentId: {
@@ -548,13 +559,44 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       });
       throw error;
     }
+
+    await recordDMAccepted(instagramAccountId).catch((error) =>
+      console.error("[DM Worker] Could not record an accepted DM:", formatError(error))
+    );
+    await postPublicReply();
+  }
+
+  // A DM can wait for hours. If its campaign was switched off or stopped
+  // matching meanwhile, nothing above touched its row, so close it here.
+  const waited = job.data.dmSlotAt !== undefined;
+  if (waited) {
+    await prisma.dmLog.updateMany({
+      where: {
+        commentId,
+        status: "PENDING",
+        automationId: { notIn: triggeredIds },
+      },
+      data: {
+        status: "FAILED",
+        errorMessage: "The campaign was switched off or changed while this DM waited",
+      },
+    });
+  }
+
+  // Wait inside the queue as the same job, so its id still blocks a redelivered
+  // webhook and the wait does not count as an attempt.
+  if (resumeAt !== null) {
+    await job.updateData({ ...job.data, dmSlotAt: resumeAt });
+    await job.moveToDelayed(resumeAt, token);
+    throw new DelayedError();
   }
 
   // No trigger word, so no DM: the post's own campaign may still answer it in
   // public. Only the campaign bound to this post answers, so an any-post
   // campaign never adds a second reply, and only top-level comments, so the
-  // writer never ends up talking to someone inside one thread.
-  if (triggered || job.data.parentId) return;
+  // writer never ends up talking to someone inside one thread. A comment that
+  // waited for a DM did have the trigger word, so it is not answered here.
+  if (triggeredIds.length > 0 || waited || job.data.parentId) return;
   const campaign = automations
     .map((row) => asInstagramCampaign(row))
     .find(
@@ -571,6 +613,23 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
       job.attemptsMade + 1
     );
   }
+}
+
+/** Leaves a trace of a pause on the diagnostics page. */
+async function recordDMPause(
+  workspaceId: string,
+  pausedUntil: number,
+  error: RateLimitError
+): Promise<void> {
+  const message = `Instagram refused a DM (${formatError(error)}); first DMs are paused until ${new Date(pausedUntil).toISOString()}`;
+  console.warn(`[DM Worker] ${message}`);
+  await prisma.operationalEvent
+    .create({
+      data: { workspaceId, source: "WORKER", level: "WARNING", message },
+    })
+    .catch((recordError) =>
+      console.error("[DM Worker] Failed to record a DM pause:", formatError(recordError))
+    );
 }
 
 /**
@@ -887,11 +946,14 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
   }
 }
 
-async function processJob(job: Job<DmQueueJob>): Promise<void> {
+async function processJob(
+  job: Job<DmQueueJob>,
+  token?: string
+): Promise<void> {
   if (job.name === POSTBACK_JOB_NAME) {
     return processPostback(job as Job<ProcessPostbackJob>);
   }
-  return processComment(job as Job<ProcessCommentJob>);
+  return processComment(job as Job<ProcessCommentJob>, token);
 }
 
 async function recordWorkerFailure(
