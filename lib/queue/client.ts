@@ -31,7 +31,8 @@ export interface ProcessCommentJob {
   mediaId: string;
   /** Set when the comment is a reply inside another comment's thread. */
   parentId?: string;
-  requeueAttempt?: number;
+  /** The turn this job's first DM is waiting for (epoch ms), from reserveDMSlot. */
+  dmSlotAt?: number;
   // Which path enqueued this comment. Recorded in the shared ProcessedComment
   // dedup store, which tells webhook- from polling-caught comments.
   source?: CommentSource;
@@ -62,8 +63,7 @@ export function getDMQueue(): Queue<DmQueueJob> {
         // deterministic (comment_<acct>_<id>), so a retained failed job would
         // block a redelivered webhook from ever retrying that comment. Clearing
         // them lets a later delivery re-enqueue and try again once a transient
-        // failure (e.g. an Instagram rate-limit window) has passed. Failure
-        // detail is still preserved in DmLog.
+        // failure has passed. Failure detail is still preserved in DmLog.
         removeOnFail: { age: 300, count: 2000 },
         attempts: 3,
         backoff: {

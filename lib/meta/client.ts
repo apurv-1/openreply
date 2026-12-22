@@ -28,8 +28,8 @@ export class TokenExpiredError extends MetaApiError {
 }
 
 export class RateLimitError extends MetaApiError {
-  constructor(message: string, fbTraceId?: string) {
-    super(368, undefined, fbTraceId, message);
+  constructor(code: number, message: string, fbTraceId?: string) {
+    super(code, undefined, fbTraceId, message);
     this.name = "RateLimitError";
   }
 }
@@ -121,10 +121,10 @@ async function handleResponse<T>(response: Response): Promise<T> {
     switch (code) {
       case 190:
         throw new TokenExpiredError(message, traceId);
-      case 368:
       case 4:
       case 17:
-        throw new RateLimitError(message, traceId);
+      case 613:
+        throw new RateLimitError(code, message, traceId);
       case 10:
       case 100:
       case 200:

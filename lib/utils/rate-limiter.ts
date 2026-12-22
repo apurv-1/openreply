@@ -1,25 +1,24 @@
 /**
- * Rate Limiter
+ * Paces the first DM to each Instagram commenter (Meta calls it a private reply).
  *
- * Redis-based rate limiter for Instagram private replies.
+ * Meta documents 750 of these per hour per professional account, but it can
+ * refuse far sooner: on 22 Dec 2026 it began answering with error 613 after
+ * about 127 in an hour. So sends are spread evenly at a much lower rate, and a
+ * refusal pauses every first DM on the account. A DM that cannot go yet is given a
+ * time, and the worker moves its job to that time.
  *
- * The cap matches Meta's documented limit for this exact call: 750 private
- * replies per hour per Instagram professional account, for comments on posts
- * and reels. Exceeding it risks 429s and app-level restrictions, so the worker
- * requeues rather than pushing through.
- * https://developers.facebook.com/docs/graph-api/overview/rate-limiting/
- *
- * Note this is a hard ceiling with no headroom. If Meta throttles before the
- * documented limit, or other calls on the same account share the bucket, lower
- * this value.
+ * DMs to people who tapped a button are a different call and are not paced here.
+ * https://developers.facebook.com/documentation/instagram-platform/overview
  */
 
 import Redis from "ioredis";
 
-const RATE_LIMIT_MAX = 750; // private replies per hour, per Meta's documented cap
-const RATE_LIMIT_WINDOW = 3600; // 1 hour in seconds
-const REQUEUE_DELAY_MS = 30 * 60 * 1000; // 30 minutes
-const MAX_REQUEUE_ATTEMPTS = 3;
+export const DMS_PER_HOUR = 100;
+export const DM_INTERVAL_MS = (60 * 60 * 1000) / DMS_PER_HOUR;
+export const FIRST_PAUSE_MS = 30 * 60 * 1000;
+export const MAX_PAUSE_MS = 4 * 60 * 60 * 1000;
+// How long the number of pauses in a row is remembered without a new one.
+const PAUSE_MEMORY_MS = 24 * 60 * 60 * 1000;
 
 let redis: Redis | null = null;
 
@@ -32,195 +31,98 @@ function getRedis(): Redis {
   return redis;
 }
 
-export interface RateLimitResult {
-  allowed: boolean;
-  currentCount: number;
-  remainingDMs: number;
-  shouldRequeue: boolean;
-  requeueDelayMs: number;
-  shouldSkip: boolean;
-  reserved: boolean;
-}
+const nextKey = (accountId: string) => `rate:dm:next:${accountId}`;
+const lastKey = (accountId: string) => `rate:dm:last:${accountId}`;
+const pauseKey = (accountId: string) => `rate:dm:pause:${accountId}`;
+const pauseCountKey = (accountId: string) => `rate:dm:pauses:${accountId}`;
 
-const RESERVE_DM_SLOT_SCRIPT = `
-local current = tonumber(redis.call("GET", KEYS[1]) or "0")
-local max = tonumber(ARGV[1])
-local ttl = tonumber(ARGV[2])
-
-if current >= max then
-  return {0, current, 0}
+// KEYS: next, pause, last. ARGV: now, interval, turn ("" to take a new one).
+// Turns only spread out the waiting. What limits the rate is the gap since the
+// last DM, so jobs that wake late still go one at a time and none is sent to
+// the back of the line. Returns 0 when the DM may go now, which claims the send,
+// or the time to wait for.
+const RESERVE_SCRIPT = `
+local now = tonumber(ARGV[1])
+local interval = tonumber(ARGV[2])
+local turn = tonumber(ARGV[3])
+local paused_until = tonumber(redis.call("GET", KEYS[2]) or "0")
+if not turn then
+  turn = math.max(now, tonumber(redis.call("GET", KEYS[1]) or "0"), paused_until)
+  local next_turn = turn + interval
+  redis.call("SET", KEYS[1], string.format("%.0f", next_turn), "PX", string.format("%.0f", next_turn - now))
 end
-
-local next_count = redis.call("INCR", KEYS[1])
-if next_count == 1 then
-  redis.call("EXPIRE", KEYS[1], ttl)
+local last = tonumber(redis.call("GET", KEYS[3]) or "0")
+local ready = math.max(turn, paused_until, last + interval)
+if ready <= now then
+  redis.call("SET", KEYS[3], string.format("%.0f", now), "PX", ARGV[2])
+  return 0
 end
-
-return {1, next_count, max - next_count}
+return ready
 `;
 
-function toScriptNumber(value: unknown): number {
-  if (typeof value === "number") return value;
-  if (typeof value === "string") return Number.parseInt(value, 10);
-  return 0;
-}
-
-function blockedResult(
-  count: number,
-  requeueAttempt: number
-): RateLimitResult {
-  if (requeueAttempt >= MAX_REQUEUE_ATTEMPTS) {
-    return {
-      allowed: false,
-      currentCount: count,
-      remainingDMs: 0,
-      shouldRequeue: false,
-      requeueDelayMs: 0,
-      shouldSkip: true,
-      reserved: false,
-    };
-  }
-
-  return {
-    allowed: false,
-    currentCount: count,
-    remainingDMs: 0,
-    shouldRequeue: true,
-    requeueDelayMs: REQUEUE_DELAY_MS,
-    shouldSkip: false,
-    reserved: false,
-  };
-}
+// KEYS: pause, pause count. ARGV: now, first pause, longest pause, memory.
+// Several sends can be refused at once; only the first starts a pause.
+const PAUSE_SCRIPT = `
+local now = tonumber(ARGV[1])
+local paused_until = tonumber(redis.call("GET", KEYS[1]) or "0")
+if paused_until > now then
+  return paused_until
+end
+local count = redis.call("INCR", KEYS[2])
+redis.call("PEXPIRE", KEYS[2], ARGV[4])
+local length = math.min(tonumber(ARGV[2]) * 2 ^ (count - 1), tonumber(ARGV[3]))
+local resume = now + length
+redis.call("SET", KEYS[1], string.format("%.0f", resume), "PX", string.format("%.0f", length))
+return resume
+`;
 
 /**
- * Check if an Instagram account is within its DM rate limit.
- *
- * Uses a Redis counter with a 1-hour TTL per account.
- * Key pattern: `rate:dm:{instagramAccountId}`
- *
- * @param instagramAccountId - The Instagram account ID to check
- * @param requeueAttempt - How many times this job has been requeued (0 = first attempt)
- * @returns Rate limit result with action recommendations
- */
-export async function checkRateLimit(
-  instagramAccountId: string,
-  requeueAttempt: number = 0
-): Promise<RateLimitResult> {
-  const client = getRedis();
-  const key = `rate:dm:${instagramAccountId}`;
-
-  const currentCount = await client.get(key);
-  const count = currentCount ? parseInt(currentCount, 10) : 0;
-
-  if (count >= RATE_LIMIT_MAX) {
-    // Over the limit
-    if (requeueAttempt >= MAX_REQUEUE_ATTEMPTS) {
-      // Exceeded max requeue attempts — skip this DM
-      return {
-        allowed: false,
-        currentCount: count,
-        remainingDMs: 0,
-        shouldRequeue: false,
-        requeueDelayMs: 0,
-        shouldSkip: true,
-        reserved: false,
-      };
-    }
-
-    return {
-      allowed: false,
-      currentCount: count,
-      remainingDMs: 0,
-      shouldRequeue: true,
-      requeueDelayMs: REQUEUE_DELAY_MS,
-      shouldSkip: false,
-      reserved: false,
-    };
-  }
-
-  return {
-    allowed: true,
-    currentCount: count,
-    remainingDMs: RATE_LIMIT_MAX - count,
-    shouldRequeue: false,
-    requeueDelayMs: 0,
-    shouldSkip: false,
-    reserved: false,
-  };
-}
-
-/**
- * Atomically reserve a DM send slot for an Instagram account.
- * This is the worker-safe path; it prevents concurrent jobs from all passing
- * the rate-limit check before any of them increments the Redis counter.
+ * Returns null when this DM may be sent now, and claims the send. Otherwise
+ * returns when (epoch ms) to ask again, with that time as `turn`.
  */
 export async function reserveDMSlot(
-  instagramAccountId: string,
-  requeueAttempt: number = 0
-): Promise<RateLimitResult> {
-  const client = getRedis();
-  const key = `rate:dm:${instagramAccountId}`;
-
-  const result = await client.eval(
-    RESERVE_DM_SLOT_SCRIPT,
-    1,
-    key,
-    RATE_LIMIT_MAX,
-    RATE_LIMIT_WINDOW
+  accountId: string,
+  turn?: number
+): Promise<number | null> {
+  const waitUntil = Number(
+    await getRedis().eval(
+      RESERVE_SCRIPT,
+      3,
+      nextKey(accountId),
+      pauseKey(accountId),
+      lastKey(accountId),
+      Date.now(),
+      DM_INTERVAL_MS,
+      turn ?? ""
+    )
   );
-  const values = Array.isArray(result) ? result : [];
-  const allowedFlag = toScriptNumber(values[0]);
-  const count = toScriptNumber(values[1]);
-  const remaining = toScriptNumber(values[2]);
-
-  if (allowedFlag !== 1) {
-    return blockedResult(count, requeueAttempt);
-  }
-
-  return {
-    allowed: true,
-    currentCount: count,
-    remainingDMs: remaining,
-    shouldRequeue: false,
-    requeueDelayMs: 0,
-    shouldSkip: false,
-    reserved: true,
-  };
+  return waitUntil === 0 ? null : waitUntil;
 }
 
 /**
- * Backwards-compatible helper for tests and admin scripts.
- * Prefer reserveDMSlot in workers.
+ * Stops first DMs on this account after Instagram refused one for its rate
+ * limit. The pause is 30 minutes and doubles, up to 4 hours, while Instagram
+ * keeps refusing. Returns when sending resumes (epoch ms).
  */
-export async function incrementDMCounter(
-  instagramAccountId: string
-): Promise<number> {
-  const result = await reserveDMSlot(instagramAccountId, MAX_REQUEUE_ATTEMPTS);
-  return result.currentCount;
+export async function pauseDMs(accountId: string): Promise<number> {
+  return Number(
+    await getRedis().eval(
+      PAUSE_SCRIPT,
+      2,
+      pauseKey(accountId),
+      pauseCountKey(accountId),
+      Date.now(),
+      FIRST_PAUSE_MS,
+      MAX_PAUSE_MS,
+      PAUSE_MEMORY_MS
+    )
+  );
 }
 
-/**
- * Get the current DM count for an Instagram account.
- */
-export async function getCurrentDMCount(
-  instagramAccountId: string
-): Promise<number> {
+/** Instagram accepted a first DM, so the next pause starts at 30 minutes again. */
+export async function recordDMAccepted(accountId: string): Promise<void> {
   const client = getRedis();
-  const key = `rate:dm:${instagramAccountId}`;
-  const count = await client.get(key);
-  return count ? parseInt(count, 10) : 0;
+  // A send already under way when a pause began says nothing about the limit now.
+  if (await client.exists(pauseKey(accountId))) return;
+  await client.del(pauseCountKey(accountId));
 }
-
-/**
- * Reset the rate limiter for an account (useful for testing).
- */
-export async function resetRateLimit(
-  instagramAccountId: string
-): Promise<void> {
-  const client = getRedis();
-  const key = `rate:dm:${instagramAccountId}`;
-  await client.del(key);
-}
-
-// Export constants for use in tests
-export { RATE_LIMIT_MAX, RATE_LIMIT_WINDOW, REQUEUE_DELAY_MS, MAX_REQUEUE_ATTEMPTS };
